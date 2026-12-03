@@ -13,8 +13,8 @@ with app.app_context():
         raise SystemExit('Create a student account and recruiter account before seeding applications.')
 
     samples = [
-        ('Application Developer', 'Ongoing', 0, 0.88),
-        ('Data Analyst', 'Completed', 14, 0.76),
+        ('Application Developer', 'Under Review', 0, 0.88),
+        ('Data Analyst', 'Under Review', 14, 0.76),
         ('UX Designer', 'Applied', 30, 0.68),
         ('Cloud Engineer', 'Rejected', 45, 0.42),
         ('Product Analyst', 'Offered', 60, 0.91),
