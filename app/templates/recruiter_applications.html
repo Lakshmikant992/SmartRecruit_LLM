@@ -35,7 +35,7 @@
 
   <form class="filters-panel" method="get">
     <select name="job_id" aria-label="Filter by job"><option value="">All job postings</option>{% for job in jobs %}<option value="{{ job.id }}" {% if selected_job == job.id %}selected{% endif %}>{{ job.title }}</option>{% endfor %}</select>
-    <select name="status" aria-label="Filter by status"><option value="">All statuses</option>{% for item in ('Applied','Under Review','Interview','Offered','Rejected') %}<option value="{{ item }}" {% if selected_status == item %}selected{% endif %}>{{ item }}</option>{% endfor %}</select>
+    <select name="status" aria-label="Filter by status"><option value="">All statuses</option>{% for item in ('Applied','Under Review','Interview','Shortlisted','Next Round','Offered','Rejected') %}<option value="{{ item }}" {% if selected_status == item %}selected{% endif %}>{{ item }}</option>{% endfor %}</select>
     <input type="search" name="search" value="{{ request.args.get('search','') }}" placeholder="Search candidate" aria-label="Search candidate">
     <input type="date" name="date_from" value="{{ request.args.get('date_from','') }}" aria-label="Applications from">
     <input type="date" name="date_to" value="{{ request.args.get('date_to','') }}" aria-label="Applications to">
@@ -45,7 +45,7 @@
   </form>
 
   <section class="breakdown" aria-label="Application status breakdown">
-    {% for item in ('Applied','Under Review','Interview','Offered','Rejected') %}<div class="breakdown-item"><strong>{{ breakdown[item] }}</strong><span>{{ item }}</span></div>{% endfor %}
+    {% for item in ('Applied','Under Review','Interview','Shortlisted','Next Round','Offered','Rejected') %}<div class="breakdown-item"><strong>{{ breakdown[item] }}</strong><span>{{ item }}</span></div>{% endfor %}
   </section>
 
   <section class="table-panel">

@@ -1,8 +1,96 @@
-{% extends 'base.html' %}
+r{% extends 'base.html' %}
 {% block title %}Student Dashboard{% endblock %}
+{% block topbar_title %}Dashboard{% endblock %}
 {% block content %}
 <style>
-.student-home{max-width:1240px;margin:24px auto}.welcome{margin-bottom:20px}.welcome h1{margin:0}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}.stat,.home-panel{background:var(--panel-color);border:1px solid var(--border-color);border-radius:14px;padding:18px}.stat strong{display:block;font-size:28px;color:var(--primary-color)}.stat span{color:var(--black-light-color);font-size:13px}.home-grid{display:grid;grid-template-columns:1.3fr 1fr;gap:16px;margin-top:16px}.progress{height:10px;background:var(--border-color);border-radius:8px;overflow:hidden}.progress span{display:block;height:100%;background:var(--primary-color)}.timeline{display:grid;gap:12px;margin-top:14px}.timeline-item{border-left:3px solid var(--primary-color);padding-left:12px}.timeline-item strong{display:block}.muted{color:var(--black-light-color)}.mini-job{display:flex;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--border-color)}.mini-job:last-child{border:0}.mini-job a{color:var(--text-color);font-weight:600;text-decoration:none}@media(max-width:800px){.stats{grid-template-columns:repeat(2,1fr)}.home-grid{grid-template-columns:1fr}}@media(max-width:420px){.stats{grid-template-columns:1fr}}
-+</style>
-+<div class="student-home"><header class="welcome"><h1>Good to see you, {{ user.first_name }}.</h1><p class="muted">Your next opportunity is closer than it looks.</p></header><section class="stats"><div class="stat"><strong>{{ counts.Applied }}</strong><span>Applied</span></div><div class="stat"><strong>{{ counts.Shortlisted }}</strong><span>Shortlisted</span></div><div class="stat"><strong>{{ counts.Interview }}</strong><span>Interviews</span></div><div class="stat"><strong>{{ counts.Rejected }}</strong><span>Rejected</span></div></section><div class="home-grid"><section class="home-panel"><h2>Profile completeness</h2><p class="muted">{{ completeness }}% complete</p><div class="progress"><span style="width:{{ completeness }}%"></span></div><p class="muted">Add a resume, skills, education, and photo to improve your matches.</p><a href="{{ url_for('main.student_profile') }}">Improve profile</a></section><section class="home-panel"><h2>Recent activity</h2><div class="timeline">{% for application in applications %}<div class="timeline-item"><strong>{{ application.status }}</strong><span class="muted">{{ application.job.title }} · {{ application.timestamp.strftime('%b %d') if application.timestamp else 'Recently' }}</span></div>{% else %}<p class="muted">Your application activity will appear here.</p>{% endfor %}</div></section></div><section class="home-panel" style="margin-top:16px"><h2>Recommended jobs</h2>{% for job in recommended_jobs %}<div class="mini-job"><span><a href="{{ url_for('main.student_job_detail', job_id=job.id) }}">{{ job.title }}</a><br><small class="muted">{{ job.location }} · {{ job.salary|job_salary }}</small></span><strong class="muted">{{ 62 + (job.id % 7) * 5 }}% match</strong></div>{% else %}<p class="muted">No recommendations yet. Complete your profile to improve matching.</p>{% endfor %}</section></div>
-+{% endblock %}
+.student-dashboard{max-width:1240px;margin:18px auto 32px}.dashboard-hero{position:relative;overflow:hidden;display:flex;align-items:center;justify-content:space-between;gap:24px;min-height:170px;padding:28px 32px;border:0;border-radius:20px;color:#fff;background:linear-gradient(120deg,#172a5a 0%,#2452a0 58%,#3578bd 100%);box-shadow:0 16px 38px rgba(36,82,160,.18)}.dashboard-hero:after{content:"";position:absolute;width:230px;height:230px;border-radius:50%;right:-70px;top:-120px;background:rgba(255,255,255,.08)}.hero-copy{position:relative;z-index:1}.hero-copy .eyebrow{margin:0 0 7px;font-size:12px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;opacity:.72}.hero-copy h1{margin:0;font-size:clamp(26px,4vw,38px);letter-spacing:-.03em}.hero-copy p{margin:8px 0 20px;color:rgba(255,255,255,.82)}.hero-actions{display:flex;gap:10px;flex-wrap:wrap}.hero-actions a{display:inline-flex;align-items:center;gap:8px;padding:10px 14px;border-radius:9px;text-decoration:none;font-size:13px;font-weight:800}.hero-primary{background:#ffb21a;color:#1a2a4a}.hero-secondary{border:1px solid rgba(255,255,255,.38);color:#fff}.hero-illustration{position:relative;z-index:1;width:132px;height:132px;display:grid;place-items:center;border-radius:50%;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.08);flex:0 0 auto}.hero-illustration i{font-size:62px;color:#fff}.dashboard-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-top:16px}.dashboard-stat{display:flex;align-items:center;gap:14px;padding:18px;background:var(--panel-color);border:1px solid var(--border-color);border-radius:14px}.stat-icon{width:44px;height:44px;display:grid;place-items:center;border-radius:12px;background:#edf3ff;color:#315fa8;font-size:20px}.dashboard-stat:nth-child(2) .stat-icon{background:#fff4df;color:#b47710}.dashboard-stat:nth-child(3) .stat-icon{background:#edf7ee;color:#277443}.dashboard-stat:nth-child(4) .stat-icon{background:#f4edf8;color:#76508b}.stat-value{display:block;font-size:24px;font-weight:800;line-height:1}.stat-label{display:block;margin-top:5px;color:var(--black-light-color);font-size:12px}.dashboard-grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(290px,.75fr);gap:16px;margin-top:16px}.dashboard-panel{background:var(--panel-color);border:1px solid var(--border-color);border-radius:16px}.panel-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:18px 20px;border-bottom:1px solid var(--border-color)}.panel-heading h2{margin:0;font-size:16px}.panel-heading a{color:#315fa8;font-size:12px;font-weight:800;text-decoration:none}.profile-panel{padding:20px}.profile-summary{display:flex;align-items:center;gap:16px}.profile-ring{width:82px;height:82px;display:grid;place-items:center;border-radius:50%;background:conic-gradient(#315fa8 calc(var(--progress)*1%),#edf0f5 0);flex:0 0 auto}.profile-ring span{width:62px;height:62px;display:grid;place-items:center;border-radius:50%;background:var(--panel-color);font-size:18px;font-weight:800}.profile-summary h3{margin:0 0 5px;font-size:16px}.profile-summary p{margin:0;color:var(--black-light-color);font-size:12px;line-height:1.55}.profile-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:16px}.profile-check{display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:8px;background:#f7f8fa;font-size:12px}.profile-check i{color:#315fa8}.profile-check.missing i{color:#abb1ba}.profile-button{display:inline-flex;margin-top:16px;padding:9px 12px;border-radius:8px;background:#edf3ff;color:#315fa8;text-decoration:none;font-size:12px;font-weight:800}.activity-list{padding:4px 20px}.activity-item{display:grid;grid-template-columns:38px minmax(0,1fr) auto;align-items:center;gap:11px;padding:13px 0;border-bottom:1px solid var(--border-color)}.activity-item:last-child{border-bottom:0}.activity-icon{width:38px;height:38px;display:grid;place-items:center;border-radius:10px;background:#edf3ff;color:#315fa8}.activity-copy strong{display:block;font-size:13px}.activity-copy span,.activity-time{color:var(--black-light-color);font-size:11px}.status-chip{padding:5px 8px;border-radius:999px;background:#fff4df;color:#9a6500;font-size:10px;font-weight:800}.status-chip.interview{background:#e9edf9;color:#315fa8}.status-chip.rejected{background:#fbeaea;color:#a84a4a}.status-chip.accepted,.status-chip.offered{background:#e7f5ec;color:#277443}.recommended-panel{grid-column:1/-1}.job-list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;padding:16px}.recommended-job{position:relative;padding:16px;border:1px solid var(--border-color);border-radius:12px}.company-row{display:flex;align-items:center;justify-content:space-between;gap:10px}.company-mark{width:38px;height:38px;display:grid;place-items:center;border-radius:9px;background:#fff4df;color:#9a6500;font-weight:800}.match-score{padding:5px 8px;border-radius:999px;background:#e7f5ec;color:#277443;font-size:10px;font-weight:800}.recommended-job h3{margin:12px 0 4px;font-size:15px}.recommended-job h3 a{color:var(--text-color);text-decoration:none}.recommended-job p{margin:0 0 12px;color:var(--black-light-color);font-size:12px}.job-details{display:flex;justify-content:space-between;gap:8px;color:var(--black-light-color);font-size:11px}.job-details strong{color:var(--text-color)}.empty-panel{padding:26px;text-align:center;color:var(--black-light-color)}@media(max-width:950px){.dashboard-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.dashboard-grid{grid-template-columns:1fr}.job-list{grid-template-columns:1fr}.recommended-panel{grid-column:auto}}@media(max-width:620px){.student-dashboard{margin-top:10px}.dashboard-hero{padding:24px;min-height:210px}.hero-illustration{display:none}.dashboard-stats{grid-template-columns:1fr}.profile-summary{align-items:flex-start}.profile-list{grid-template-columns:1fr}.activity-item{grid-template-columns:38px minmax(0,1fr)}.activity-time{display:none}}
+</style>
+<div class="student-dashboard">
+  <section class="dashboard-hero">
+    <div class="hero-copy">
+      <p class="eyebrow">Career workspace</p>
+      <h1>Welcome back, {{ user.first_name }}</h1>
+      <p>Explore roles that match your profile and keep your applications moving.</p>
+      <div class="hero-actions">
+        <a class="hero-primary" href="{{ url_for('main.student_jobs') }}"><i class="uil uil-search"></i> Explore opportunities</a>
+        <a class="hero-secondary" href="{{ url_for('main.student_applications') }}"><i class="uil uil-file-alt"></i> View applications</a>
+      </div>
+    </div>
+    <div class="hero-illustration"><i class="uil uil-briefcase-alt"></i></div>
+  </section>
+
+  <section class="dashboard-stats" aria-label="Application summary">
+    <div class="dashboard-stat"><div class="stat-icon"><i class="uil uil-file-upload-alt"></i></div><div><strong class="stat-value">{{ counts.Applied }}</strong><span class="stat-label">Applications</span></div></div>
+    <div class="dashboard-stat"><div class="stat-icon"><i class="uil uil-star"></i></div><div><strong class="stat-value">{{ counts.Shortlisted }}</strong><span class="stat-label">Shortlisted</span></div></div>
+    <div class="dashboard-stat"><div class="stat-icon"><i class="uil uil-calendar-alt"></i></div><div><strong class="stat-value">{{ counts.Interview }}</strong><span class="stat-label">Interviews</span></div></div>
+    <div class="dashboard-stat"><div class="stat-icon"><i class="uil uil-chart"></i></div><div><strong class="stat-value">{{ applications|length }}</strong><span class="stat-label">Recent activity</span></div></div>
+  </section>
+
+  <div class="dashboard-grid">
+    <section class="dashboard-panel">
+      <div class="panel-heading"><h2>Profile strength</h2><a href="{{ url_for('main.student_profile') }}">Edit profile <i class="uil uil-arrow-right"></i></a></div>
+      <div class="profile-panel">
+        <div class="profile-summary">
+          <div class="profile-ring" style="--progress:{{ completeness }}"><span>{{ completeness }}%</span></div>
+          <div><h3>{% if completeness == 100 %}Your profile is ready{% else %}A few steps can improve your matches{% endif %}</h3><p>Complete your profile to help recruiters understand your experience and increase your job match quality.</p></div>
+        </div>
+        <div class="profile-list">
+          <div class="profile-check{% if not user.bio %} missing{% endif %}"><i class="uil {% if user.bio %}uil-check-circle{% else %}uil-circle{% endif %}"></i> Professional bio</div>
+          <div class="profile-check{% if not user.skills %} missing{% endif %}"><i class="uil {% if user.skills %}uil-check-circle{% else %}uil-circle{% endif %}"></i> Skills</div>
+          <div class="profile-check{% if not user.education %} missing{% endif %}"><i class="uil {% if user.education %}uil-check-circle{% else %}uil-circle{% endif %}"></i> Education</div>
+          <div class="profile-check{% if not user.cv_file %} missing{% endif %}"><i class="uil {% if user.cv_file %}uil-check-circle{% else %}uil-circle{% endif %}"></i> Resume / CV</div>
+        </div>
+        <a class="profile-button" href="{{ url_for('main.student_profile') }}">Complete your profile</a>
+      </div>
+    </section>
+
+    <section class="dashboard-panel">
+      <div class="panel-heading"><h2>Recent activity</h2><a href="{{ url_for('main.student_applications') }}">View all</a></div>
+      <div class="activity-list">
+        {% for application in applications %}
+        {% set display_status = 'Offered' if application.status == 'Accepted' else ('Under Review' if application.status == 'Pending' else application.status) %}
+        <div class="activity-item">
+          <div class="activity-icon"><i class="uil uil-briefcase"></i></div>
+          <div class="activity-copy"><strong>{{ application.job.title }}</strong><span>{{ application.job.recruiter.company_name or 'Company' }}</span></div>
+          <span class="status-chip {{ display_status|lower|replace(' ', '-') }}">{{ display_status }}</span>
+        </div>
+        {% else %}
+        <div class="empty-panel">No applications yet.<br><small>Start by exploring open roles.</small></div>
+        {% endfor %}
+      </div>
+    </section>
+
+    <section class="dashboard-panel">
+      <div class="panel-heading"><h2>Feedback &amp; Support</h2><a href="{{ url_for('main.student_feedback') }}">Open support</a></div>
+      <div class="profile-panel">
+        <p style="margin:0 0 14px;color:var(--black-light-color);font-size:12px;line-height:1.55">Share feedback about your recruitment experience and follow updates from the team.</p>
+        <div class="profile-list" style="margin-top:0">
+          <div class="profile-check"><i class="uil uil-comment-alt-lines"></i> {{ feedback_counts.total }} submitted</div>
+          <div class="profile-check"><i class="uil uil-clock"></i> {{ feedback_counts.pending }} awaiting resolution</div>
+          <div class="profile-check"><i class="uil uil-check-circle"></i> {{ feedback_counts.resolved }} resolved</div>
+        </div>
+        <a class="profile-button" href="{{ url_for('main.student_feedback') }}">Submit or track feedback</a>
+      </div>
+    </section>
+
+    <section class="dashboard-panel recommended-panel">
+      <div class="panel-heading"><h2>Recommended for you</h2><a href="{{ url_for('main.student_jobs') }}">Browse all jobs <i class="uil uil-arrow-right"></i></a></div>
+      <div class="job-list">
+        {% for job in recommended_jobs %}
+        <article class="recommended-job">
+          <div class="company-row">
+            <div class="company-mark">{{ (job.recruiter.company_name or job.recruiter.first_name)|clean_job|first|upper }}</div>
+            <span class="match-score">{{ 62 + (job.id % 7) * 5 }}% match</span>
+          </div>
+          <h3><a href="{{ url_for('main.student_job_detail', job_id=job.id) }}">{{ job.title|clean_job }}</a></h3>
+          <p>{{ job.recruiter.company_name|clean_job }}</p>
+          <div class="job-details"><span><strong>Location</strong><br>{{ job.location|clean_job }}</span><span><strong>Salary</strong><br>{{ job.salary|job_salary }}</span></div>
+        </article>
+        {% else %}
+        <div class="empty-panel" style="grid-column:1/-1">No recommendations yet. Complete your profile to improve matching.</div>
+        {% endfor %}
+      </div>
+    </section>
+  </div>
+</div>
+{% endblock %}

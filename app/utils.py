@@ -7,6 +7,7 @@ import json
 import time
 import logging
 import pdfplumber  # type: ignore
+from flask import current_app
 
 logging.basicConfig(level=logging.DEBUG)
 
@@ -196,7 +197,7 @@ def rank_resume_comparison(candidates, job_description):
     explanation = f'{ranking_summary}. ' + ('The top candidate has the strongest overlap with the job requirements.' if ranked else 'Select at least two applicants to compare.')
     return {'candidates': ranked, 'strong_match': strong_match, 'common_missing': common_missing[:8], 'summary': explanation}
 
-def generate_interview_questions(cv_text, job_description, max_retries=10):
+def generate_interview_questions(cv_text, job_description, max_retries=10, question_count=10):
     """
     Generates personalized interview questions based on the candidate's CV and the job description.
 
@@ -208,10 +209,13 @@ def generate_interview_questions(cv_text, job_description, max_retries=10):
     Returns:
         list: A list of generated interview questions or an error message.
     """
+    if not current_app.config.get('API_TOKEN'):
+        logging.warning('Interview question generation skipped because API_TOKEN is not configured.')
+        return ["Error: Configure API_TOKEN to generate interview questions."]
     prompt = f"""Below is an instruction that describes a task, paired with an input that provides further context. Write a response that appropriately completes the request.
 
 ### Instruction:
-Generate 10 personalized interview questions based on the candidate's experience and the job description provided. Don't add anything else, just give the 10 questions and don't repeat questions.
+Generate {question_count} personalized interview questions based on the candidate's experience and the job description provided. Don't add anything else, just give the questions and don't repeat questions.
 
 ### Input:
 Candidate's Resume:
@@ -250,10 +254,10 @@ Job Description:
             logging.debug("Generated Questions: %s", questions)
 
             # Ensure exactly 10 questions are returned
-            if len(questions) == 10:
-                return questions
+            if len(questions) >= question_count:
+                return questions[:question_count]
             else:
-                logging.warning("Generated questions count is not 10. Attempt %d.", attempt + 1)
+                logging.warning("Generated questions count is below %s. Attempt %d.", question_count, attempt + 1)
 
         except (requests.exceptions.HTTPError, requests.exceptions.RequestException) as e:
             # Exponential backoff for retries
@@ -265,6 +269,96 @@ Job Description:
             break
 
     return ["Error: Could not generate questions after multiple attempts."]
+
+
+def generate_interview_followup(question, answer, job_description, max_retries=1):
+    """Generate one job-grounded follow-up question; return None if the AI service fails."""
+    if not current_app.config.get('API_TOKEN'):
+        logging.warning('Interview follow-up generation skipped because API_TOKEN is not configured.')
+        return None
+    prompt = f"""You are a fair, professional interviewer. Based on the interview question and candidate response, write exactly one concise follow-up question that probes a specific claim, decision, or missing detail. Keep it relevant to the job. Do not evaluate the candidate or include commentary.
+
+Job description:
+{job_description[:3000]}
+
+Question:
+{question[:1000]}
+
+Candidate response:
+{answer[:3000]}
+
+Follow-up question:"""
+    headers = {
+        "Authorization": f"Bearer {current_app.config.get('API_TOKEN', '')}",
+        "Content-Type": "application/json",
+    }
+    data = {"inputs": prompt, "parameters": {"max_new_tokens": 100, "temperature": 0.4, "do_sample": False}}
+    for attempt in range(max_retries):
+        try:
+            response = requests.post(
+                current_app.config['API_URL'], headers=headers, json=data, timeout=20
+            )
+            response.raise_for_status()
+            result = response.json()
+            generated_text = result[0].get('generated_text', '') if isinstance(result, list) and result else ''
+            followup = generated_text.split('Follow-up question:')[-1].strip().splitlines()[0].strip(' "')
+            if followup.endswith('?') and len(followup) <= 500:
+                return followup
+        except (requests.RequestException, ValueError, TypeError, KeyError, IndexError) as exc:
+            logging.warning('Could not generate interview follow-up (%s): %s', attempt + 1, exc)
+    return None
+
+
+def evaluate_interview_transcript(transcript, job_description, criteria=''):
+    """Evaluate interview evidence with the configured model and disclose fallback scoring."""
+    if not current_app.config.get('API_TOKEN'):
+        logging.warning('Transcript evaluation skipped because API_TOKEN is not configured.')
+        return None
+    prompt = f"""Evaluate this interview transcript only against the job requirements. Do not infer protected traits or use confidence as a personality judgment; score confidence only as clarity and ownership evidenced in the answers. Return a JSON object with integer scores from 0 to 100 for overall_score, technical_knowledge, communication, problem_solving, confidence, and job_compatibility; arrays of up to 4 short strings for strengths and weaknesses; a concise summary; and recommendation exactly one of Strongly Recommended, Recommended, or Not Recommended.
+
+Evaluation criteria:
+{criteria[:1500] or 'Assess role-relevant evidence, accuracy, clarity, reasoning, and job requirement alignment equally.'}
+
+Job description:
+{job_description[:4000]}
+
+Transcript:
+{transcript[:10000]}
+"""
+    headers = {
+        "Authorization": f"Bearer {current_app.config.get('API_TOKEN', '')}",
+        "Content-Type": "application/json",
+    }
+    data = {"inputs": prompt, "parameters": {"max_new_tokens": 700, "temperature": 0.2, "do_sample": False}}
+    try:
+        response = requests.post(
+            current_app.config['API_URL'], headers=headers, json=data, timeout=30
+        )
+        response.raise_for_status()
+        result = response.json()
+        generated_text = result[0].get('generated_text', '') if isinstance(result, list) and result else ''
+        start, end = generated_text.find('{'), generated_text.rfind('}')
+        if start < 0 or end < start:
+            raise ValueError('AI evaluation did not return JSON.')
+        report = json.loads(generated_text[start:end + 1])
+        score_fields = (
+            'overall_score', 'technical_knowledge', 'communication',
+            'problem_solving', 'confidence', 'job_compatibility',
+        )
+        for field in score_fields:
+            report[field] = max(0, min(100, int(float(report[field]))))
+        report['strengths'] = [str(item)[:300] for item in report.get('strengths', [])[:4]]
+        report['weaknesses'] = [str(item)[:300] for item in report.get('weaknesses', [])[:4]]
+        report['summary'] = str(report.get('summary', ''))[:2000]
+        if report.get('recommendation') not in {
+            'Strongly Recommended', 'Recommended', 'Not Recommended'
+        }:
+            raise ValueError('AI evaluation returned an invalid recommendation.')
+        report['source'] = 'AI'
+        return report
+    except (requests.RequestException, ValueError, TypeError, KeyError, IndexError, json.JSONDecodeError) as exc:
+        logging.warning('AI transcript evaluation unavailable: %s', exc)
+        return None
 
 def generate_feedback(question_text, response_text, job_description, max_retries=10):
     """

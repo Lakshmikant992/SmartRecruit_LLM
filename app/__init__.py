@@ -1,5 +1,8 @@
 import json
 import os
+import threading
+import time
+from datetime import datetime, timedelta
 
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
@@ -14,6 +17,55 @@ from .config import Config
 db = SQLAlchemy()
 migrate = Migrate()
 sess = Session()
+_reminder_thread_started = False
+
+
+def _start_interview_reminder_worker(app):
+    global _reminder_thread_started
+    if (
+        _reminder_thread_started
+        or not app.config.get('ENABLE_INTERVIEW_REMINDERS')
+        or not app.config.get('MAIL_SERVER')
+    ):
+        return
+    _reminder_thread_started = True
+
+    def send_reminders():
+        from .models import Application, Interview, Job
+        from .routes import _notify_interview
+
+        while True:
+            try:
+                with app.app_context():
+                    now = datetime.utcnow()
+                    due_interviews = (Interview.query.join(Application).join(Job)
+                                      .filter(
+                                          Interview.status.in_({'Scheduled', 'Rescheduled'}),
+                                          Interview.reminder_sent_at.is_(None),
+                                          Interview.scheduled_at > now,
+                                          Interview.scheduled_at <= now + timedelta(hours=24),
+                                      )
+                                      .order_by(Interview.scheduled_at.asc()).limit(50).all())
+                    for interview in due_interviews:
+                        sent = _notify_interview(
+                            interview, f'Interview reminder: {interview.application.job.title}',
+                            f'Reminder: your interview for {interview.application.job.title} is scheduled for '
+                            f'{interview.scheduled_at:%B %d, %Y at %H:%M} UTC.'
+                        )
+                        if sent:
+                            interview.reminder_sent_at = now
+                    try:
+                        db.session.commit()
+                    except Exception:
+                        db.session.rollback()
+                        app.logger.exception('Could not persist interview reminder delivery state.')
+                    finally:
+                        db.session.remove()
+            except Exception:
+                app.logger.exception('Interview reminder worker failed during its scheduled scan.')
+            time.sleep(900)
+
+    threading.Thread(target=send_reminders, name='interview-reminders', daemon=True).start()
 
 
 def _get_mongo_collection(mongo_uri, database_name):
@@ -79,11 +131,16 @@ def ensure_db_schema():
         if 'is_open' not in job_columns:
             _add_missing_column('job', 'is_open', 'is_open BOOLEAN')
             db.session.execute(text("UPDATE job SET is_open = 1 WHERE is_open IS NULL"))
+        if 'hiring_manager_id' not in job_columns:
+            _add_missing_column('job', 'hiring_manager_id', 'hiring_manager_id INTEGER')
 
     if 'application' in tables:
         app_columns = {col['name'] for col in inspector.get_columns('application')}
         if 'resume_id' not in app_columns:
             _add_missing_column('application', 'resume_id', 'resume_id INTEGER')
+        if 'message' not in app_columns:
+            _add_missing_column('application', 'message', "message TEXT")
+            db.session.execute(text("UPDATE application SET message = '' WHERE message IS NULL"))
         if 'cover_note' not in app_columns:
             _add_missing_column('application', 'cover_note', 'cover_note TEXT')
         if 'ai_score' not in app_columns:
@@ -117,9 +174,22 @@ def ensure_db_schema():
             'responses': 'responses TEXT',
             'ai_scores': 'ai_scores TEXT',
             'overall_score': 'overall_score FLOAT',
+            'questions': 'questions TEXT',
+            'config': 'config TEXT',
+            'evaluation_report': 'evaluation_report TEXT',
+            'recommendation': 'recommendation VARCHAR(30)',
+            'recruiter_recommendation': 'recruiter_recommendation VARCHAR(30)',
+            'recruiter_feedback': 'recruiter_feedback TEXT',
+            'follow_up_count': 'follow_up_count INTEGER DEFAULT 0',
+            'reminder_sent_at': 'reminder_sent_at DATETIME',
         }.items():
             if column_name not in interview_columns:
                 _add_missing_column('interview', column_name, column_sql)
+
+    if 'interview_question_sets' in tables:
+        question_set_columns = {col['name'] for col in inspector.get_columns('interview_question_sets')}
+        if 'config' not in question_set_columns:
+            _add_missing_column('interview_question_sets', 'config', "config TEXT DEFAULT '{}'")
 
     db.session.commit()
 
@@ -129,6 +199,9 @@ def create_app():
 
     app = Flask(__name__)
     app.config.from_object(Config)
+    app.config['FEEDBACK_UPLOAD_FOLDER'] = os.path.abspath(
+        os.path.join(app.instance_path, app.config['FEEDBACK_UPLOAD_FOLDER'])
+    )
     app.jinja_env.filters['from_json'] = json.loads
 
     if os.environ.get('APP_ENV', 'development').lower() == 'production' and not os.environ.get('SECRET_KEY'):
@@ -150,7 +223,11 @@ def create_app():
         from . import models
         db.create_all()
         ensure_db_schema()
+        from .utils import create_upload_folders
+        create_upload_folders(app)
+        os.makedirs(app.config['FEEDBACK_UPLOAD_FOLDER'], exist_ok=True)
         from .routes import main as main_blueprint
         app.register_blueprint(main_blueprint)
 
+        _start_interview_reminder_worker(app)
         return app

@@ -28,3 +28,17 @@ services:
         value: filesystem
       - key: MAX_CONTENT_LENGTH
         value: "16777216"
+      - key: MAIL_SERVER
+        sync: false
+      - key: MAIL_PORT
+        value: "587"
+      - key: MAIL_USE_TLS
+        value: "true"
+      - key: MAIL_USERNAME
+        sync: false
+      - key: MAIL_PASSWORD
+        sync: false
+      - key: MAIL_FROM
+        sync: false
+      - key: ENABLE_INTERVIEW_REMINDERS
+        value: "true"

@@ -2,23 +2,25 @@
 {% block title %}AI Interview{% endblock %}
 {% block content %}
 <style>
-  .student-interview{max-width:820px;margin:auto}.panel{background:var(--panel-color);border:1px solid #e8edf0;border-radius:14px;padding:24px}.question{padding:18px 0}.question h3{font-size:15px;margin:0 0 9px}.question textarea{width:100%;min-height:140px;box-sizing:border-box;border:1px solid #d7dfe3;border-radius:7px;padding:11px}.button{border:0;border-radius:7px;padding:11px 15px;background:#168b76;color:#fff;cursor:pointer;font:inherit}.score{color:#168b76;font-size:26px;font-weight:700}.notice{background:#e5f5ef;border-radius:8px;color:#187b62;padding:12px}.locked{background:#fff4dd;border-radius:8px;color:#8a5b00;padding:14px}.timer{font-size:14px;font-weight:700;color:#2f3b52;margin:6px 0 0}.progress{font-size:12px;color:#718096;margin:6px 0 12px}.actions{text-align:right;margin-top:12px}.secondary{background:#e9eef0;color:#17202a;padding:10px 14px;border:0;border-radius:7px;text-decoration:none;display:inline-block;}
+  .student-interview{max-width:860px;margin:20px auto;color:#17233d}.panel{background:var(--panel-color);border:1px solid #e6eaf2;border-radius:16px;padding:clamp(18px,4vw,32px);box-shadow:0 10px 32px rgba(20,30,60,.06)}.eyebrow{color:#6554b2;text-transform:uppercase;letter-spacing:.08em;font-size:11px;font-weight:800}.question{padding:18px 0}.question h3{font-size:19px;line-height:1.5;margin:0 0 14px}.question textarea{width:100%;min-height:180px;box-sizing:border-box;border:1px solid #d7dce8;border-radius:10px;padding:14px;font:inherit;resize:vertical}.button{border:0;border-radius:9px;padding:11px 15px;background:#5746a8;color:#fff;cursor:pointer;font:inherit}.score{color:#5746a8;font-size:28px;font-weight:800}.notice{background:#f0edff;border-radius:9px;color:#51419b;padding:13px}.timer{font-size:14px;font-weight:800;color:#37425a;margin:12px 0 0}.progress{font-size:12px;color:#718096;margin:8px 0 10px}.progress-track{height:7px;background:#eceef5;border-radius:10px;overflow:hidden}.progress-fill{height:100%;background:linear-gradient(90deg,#5746a8,#9a75eb);transition:width .2s}.actions{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-top:14px}.secondary{background:#f0edff;color:#51419b;padding:10px 14px;border:0;border-radius:9px;cursor:pointer}.voice-status{font-size:12px;color:#718096;min-height:18px}.report-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}.report-score{background:#f6f5fb;border-radius:9px;padding:12px}.report-score strong{display:block;color:#5746a8;font-size:20px}.transcript{padding:13px 0;border-bottom:1px solid #edf0f5}.transcript p{white-space:pre-wrap;line-height:1.55}.no-audio{font-size:12px;color:#718096}
 </style>
 <div class="student-interview">
   <section class="panel">
-    <h1>{{ interview.interview_type }}: {{ application.job.title }}</h1>
+    <div class="eyebrow">AI interview · {{ interview.interview_round }}</div>
+    <h1>{{ application.job.title }}</h1>
     {% if interview.status == 'Completed' or completed %}
       <div class="notice">Interview completed.</div>
-      <p class="score">Overall score: {{ interview.overall_score or 0 }}/10</p>
+      {% if evaluation_report %}
+      <p class="score">Overall score: {{ evaluation_report.get('overall_score', 0) }}/100</p>
+      <p>{{ evaluation_report.get('summary', 'Your interview responses have been saved for recruiter review.') }}</p>
+      <div class="report-grid">{% for label, key in [('Technical knowledge','technical_knowledge'),('Communication','communication'),('Problem solving','problem_solving'),('Confidence evidence','confidence'),('Job compatibility','job_compatibility')] %}<div class="report-score"><strong>{{ evaluation_report.get(key, '—') }}{% if evaluation_report.get(key) is not none %}/100{% endif %}</strong><span>{{ label }}</span></div>{% endfor %}</div>
+      {% else %}<p class="score">Interview submitted for recruiter review</p>{% endif %}
       <div class="question">
         <h3>Transcript</h3>
-        {% for idx, question in enumerate(questions) %}
-          {% set answer = responses.get(idx|string, '') %}
+        {% for question in questions %}
+          {% set answer = responses.get(loop.index0|string, '') %}
           {% if answer %}
-            <div style="margin-bottom: 14px; border-bottom: 1px solid #edf0f2; padding-bottom: 10px;">
-              <strong>{{ idx + 1 }}. {{ question }}</strong>
-              <p>{{ answer }}</p>
-            </div>
+            <div class="transcript"><strong>{{ loop.index }}. {{ question }}</strong><p>{{ answer }}</p></div>
           {% endif %}
         {% endfor %}
       </div>
@@ -26,15 +28,19 @@
       {% set total_questions = questions|length %}
       {% if total_questions %}
         <div class="progress">Question {{ current_index + 1 }} of {{ total_questions }}</div>
-        <div class="timer" id="timer">Time remaining: 02:00</div>
+        <div class="progress-track"><div class="progress-fill" style="width:{{ ((current_index + 1) / total_questions * 100)|round|int }}%"></div></div>
+        <div class="timer" id="timer" data-remaining="{{ remaining_seconds }}">Time remaining</div>
+        <p class="no-audio">Voice input uses your browser speech recognition when available. Audio is not recorded or stored.</p>
         <form method="post">
           <input type="hidden" name="question_index" value="{{ current_index }}">
+          <input type="hidden" name="interview_id" value="{{ interview.id }}">
           <div class="question">
             <h3>{{ current_index + 1 }}. {{ questions[current_index] }}</h3>
-            <textarea name="answer" placeholder="Type your answer here..." required>{{ responses.get(current_index|string, '') }}</textarea>
+            <textarea id="answer" name="answer" placeholder="Type your answer here..." required>{{ responses.get(current_index|string, '') }}</textarea>
           </div>
           <div class="actions">
-            <button class="button" type="submit">{{ 'Submit Final Answer' if current_index == total_questions - 1 else 'Save & Continue' }}</button>
+            <div><button id="speakQuestion" class="secondary" type="button">Read question aloud</button> <button id="voiceInput" class="secondary" type="button">Start voice input</button><div class="voice-status" id="voiceStatus" aria-live="polite"></div></div>
+            <button class="button" type="submit">{{ 'Submit Answer' if current_index == total_questions - 1 else 'Save & Continue' }}</button>
           </div>
         </form>
       {% else %}
@@ -44,10 +50,9 @@
   </section>
 </div>
 <script>
-  const timeLimit = 120;
   const timerEl = document.getElementById('timer');
   if (timerEl) {
-    let remaining = timeLimit;
+    let remaining = Number(timerEl.dataset.remaining || 0);
     const interval = setInterval(() => {
       remaining -= 1;
       const minutes = String(Math.floor(remaining / 60)).padStart(2, '0');
@@ -55,11 +60,41 @@
       timerEl.textContent = 'Time remaining: ' + minutes + ':' + seconds;
       if (remaining <= 0) {
         clearInterval(interval);
-        timerEl.textContent = 'Time expired';
-        const form = timerEl.closest('form');
+        timerEl.textContent = 'Time expired — submitting your current response';
+        const form = timerEl.closest('section').querySelector('form');
         if (form) form.submit();
       }
     }, 1000);
   }
+
+  const questionText = document.querySelector('.question h3')?.textContent || '';
+  const voiceStatus = document.getElementById('voiceStatus');
+  document.getElementById('speakQuestion')?.addEventListener('click', () => {
+    if (!('speechSynthesis' in window)) {
+      voiceStatus.textContent = 'Speech playback is not supported by this browser.';
+      return;
+    }
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(new SpeechSynthesisUtterance(questionText));
+  });
+  document.getElementById('voiceInput')?.addEventListener('click', event => {
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Recognition) {
+      voiceStatus.textContent = 'Voice input is not supported by this browser. You can type your answer instead.';
+      return;
+    }
+    const recognition = new Recognition();
+    recognition.lang = navigator.language || 'en-US';
+    recognition.interimResults = true;
+    recognition.onresult = resultEvent => {
+      const transcript = Array.from(resultEvent.results).map(result => result[0].transcript).join('');
+      document.getElementById('answer').value = transcript;
+    };
+    recognition.onerror = errorEvent => { voiceStatus.textContent = 'Voice input error: ' + errorEvent.error; };
+    recognition.onend = () => { event.currentTarget.textContent = 'Start voice input'; voiceStatus.textContent = 'Voice input stopped.'; };
+    recognition.start();
+    event.currentTarget.textContent = 'Listening…';
+    voiceStatus.textContent = 'Listening. Speech is converted to text in your browser.';
+  });
 </script>
 {% endblock %}

@@ -1,5 +1,10 @@
 from . import db
 from datetime import datetime
+import uuid
+
+
+def _new_feedback_ticket_id():
+    return f'FB-{uuid.uuid4().hex.upper()}'
 
 class User(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -30,9 +35,11 @@ class Job(db.Model):
     salary = db.Column(db.String(50), nullable=False)  
     date_posted = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    hiring_manager_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
     is_open = db.Column(db.Boolean, nullable=False, default=True)
     recruiter = db.relationship('User', foreign_keys=[user_id])
-    question_sets = db.relationship('InterviewQuestionSet', backref='job', lazy=True)
+    hiring_manager = db.relationship('User', foreign_keys=[hiring_manager_id])
+    question_sets = db.relationship('InterviewQuestionSet', backref='job', lazy=True, cascade='all, delete-orphan')
 
 
 class InterviewQuestionSet(db.Model):
@@ -40,6 +47,7 @@ class InterviewQuestionSet(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     job_id = db.Column(db.Integer, db.ForeignKey('job.id'), nullable=False)
     questions = db.Column(db.Text, nullable=False, default='[]')
+    config = db.Column(db.Text, nullable=False, default='{}')
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     is_active = db.Column(db.Boolean, nullable=False, default=True)
 
@@ -88,6 +96,14 @@ class Interview(db.Model):
     responses = db.Column(db.Text, nullable=True)
     ai_scores = db.Column(db.Text, nullable=True)
     overall_score = db.Column(db.Float, nullable=True)
+    questions = db.Column(db.Text, nullable=True)
+    config = db.Column(db.Text, nullable=True)
+    evaluation_report = db.Column(db.Text, nullable=True)
+    recommendation = db.Column(db.String(30), nullable=True)
+    recruiter_recommendation = db.Column(db.String(30), nullable=True)
+    recruiter_feedback = db.Column(db.Text, nullable=True)
+    follow_up_count = db.Column(db.Integer, nullable=False, default=0)
+    reminder_sent_at = db.Column(db.DateTime, nullable=True)
 
     application = db.relationship('Application', backref=db.backref('interviews', lazy=True))
     interviewer = db.relationship('User', foreign_keys=[interviewer_id])
@@ -104,3 +120,55 @@ class InterviewFeedback(db.Model):
     comments = db.Column(db.Text, nullable=False)
     recommendation = db.Column(db.String(20), nullable=False)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+
+class FeedbackTicket(db.Model):
+    __tablename__ = 'feedback_tickets'
+
+    id = db.Column(db.Integer, primary_key=True)
+    ticket_id = db.Column(db.String(40), unique=True, nullable=False, default=_new_feedback_ticket_id)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id', ondelete='SET NULL'), nullable=True)
+    application_id = db.Column(db.Integer, db.ForeignKey('application.id', ondelete='SET NULL'), nullable=True)
+    assigned_to_id = db.Column(db.Integer, db.ForeignKey('user.id', ondelete='SET NULL'), nullable=True)
+    category = db.Column(db.String(40), nullable=False)
+    rating = db.Column(db.Integer, nullable=False)
+    subject = db.Column(db.String(160), nullable=False)
+    details = db.Column(db.Text, nullable=False)
+    is_anonymous = db.Column(db.Boolean, nullable=False, default=False)
+    attachment_name = db.Column(db.String(255), nullable=True)
+    status = db.Column(db.String(20), nullable=False, default='Submitted')
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    resolved_at = db.Column(db.DateTime, nullable=True)
+
+    student = db.relationship('User', foreign_keys=[user_id])
+    assignee = db.relationship('User', foreign_keys=[assigned_to_id])
+    application = db.relationship('Application')
+    responses = db.relationship(
+        'FeedbackResponse',
+        backref='ticket',
+        lazy=True,
+        cascade='all, delete-orphan',
+        order_by='FeedbackResponse.created_at.asc()',
+    )
+
+
+class FeedbackResponse(db.Model):
+    __tablename__ = 'feedback_responses'
+
+    id = db.Column(db.Integer, primary_key=True)
+    ticket_id = db.Column(db.Integer, db.ForeignKey('feedback_tickets.id', ondelete='CASCADE'), nullable=False)
+    author_id = db.Column(db.Integer, db.ForeignKey('user.id', ondelete='SET NULL'), nullable=True)
+    body = db.Column(db.Text, nullable=False)
+    is_internal = db.Column(db.Boolean, nullable=False, default=False)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+    author = db.relationship('User')
+
+
+class FeedbackSettings(db.Model):
+    __tablename__ = 'feedback_settings'
+
+    id = db.Column(db.Integer, primary_key=True)
+    anonymous_enabled = db.Column(db.Boolean, nullable=False, default=False)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)

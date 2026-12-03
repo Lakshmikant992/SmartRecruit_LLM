@@ -13,6 +13,7 @@ flask_session/
 instance/*.db
 instance/*.sqlite
 instance/*.sqlite3
+instance/feedback_uploads/
 
 # User-generated uploads
 app/static/uploads/cv/

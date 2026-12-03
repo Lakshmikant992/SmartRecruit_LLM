@@ -1,22 +1,26 @@
-from flask import Blueprint, render_template, redirect, url_for, flash, request, session, g, current_app, abort, jsonify, send_from_directory
+from flask import Blueprint, render_template, redirect, url_for, flash, request, session, g, current_app, abort, jsonify, send_file, send_from_directory
 from markdown import markdown
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from email.message import EmailMessage
+from io import BytesIO, StringIO
+import csv
 import smtplib
 import os
+import uuid
 import re
 import pdfplumber  # type: ignore
 import logging
 import time
 import json
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from . import db, applications_collection
-from .models import User, Job, Application, Interview, InterviewFeedback, InterviewQuestionSet
-from .utils import allowed_file, evaluate_cv, extract_score, generate_interview_questions, generate_feedback, convert_keys_to_strings, extract_resume_text, rank_resume_comparison, evaluate_interview_response
+from .models import User, Job, Application, Interview, InterviewFeedback, InterviewQuestionSet, FeedbackTicket, FeedbackResponse, FeedbackSettings
+from .utils import allowed_file, evaluate_cv, extract_score, generate_interview_questions, generate_interview_followup, evaluate_interview_transcript, generate_feedback, convert_keys_to_strings, extract_resume_text, rank_resume_comparison, evaluate_interview_response
 
 main = Blueprint('main', __name__)
 
@@ -36,7 +40,13 @@ def mongo_safe_insert(data):
 INTERVIEW_STATUSES = {'Scheduled', 'Completed', 'Cancelled', 'Rescheduled', 'No Show'}
 INTERVIEW_DECISIONS = {'Selected', 'Rejected', 'On Hold', 'Next Round'}
 AI_INTERVIEW_STATUSES = {'Invited', 'In Progress', 'Completed', 'Revoked'}
-APPLICATION_STATUSES = {'Applied', 'Under Review', 'Interview', 'Offered', 'Rejected', 'Withdrawn'}
+APPLICATION_STATUSES = {'Applied', 'Under Review', 'Interview', 'Shortlisted', 'Next Round', 'Offered', 'Rejected', 'Withdrawn'}
+FEEDBACK_CATEGORIES = {
+    'Platform Experience', 'Resume Screening', 'AI Interview Experience',
+    'Recruiter Communication', 'Job Application Process', 'Technical Issues', 'Other',
+}
+FEEDBACK_STATUSES = {'Submitted', 'Under Review', 'In Progress', 'Resolved'}
+FEEDBACK_ATTACHMENT_EXTENSIONS = {'pdf', 'png', 'jpg', 'jpeg', 'webp', 'txt'}
 
 JOB_JUNK_TERMS = {'ai', 'jbfvdgj jd'}
 
@@ -128,18 +138,136 @@ def _scheduled_utc(date_value, time_value, offset_minutes):
     return local.replace(tzinfo=timezone(timedelta(minutes=-offset))).astimezone(timezone.utc).replace(tzinfo=None)
 
 
-def _ai_interview_question_set(job):
-    generated = generate_interview_questions(job.description, job.description, max_retries=2)
+def _ai_interview_config(payload):
+    difficulty = str(payload.get('difficulty', 'Medium')).strip()
+    interview_type = str(payload.get('interview_type', 'Technical')).strip()
+    try:
+        question_count = int(payload.get('question_count', 8))
+        duration = int(payload.get('duration_minutes', 30))
+    except (TypeError, ValueError):
+        raise ValueError('Choose a valid question count and interview duration.')
+    if difficulty not in {'Easy', 'Medium', 'Hard'}:
+        raise ValueError('Choose Easy, Medium, or Hard difficulty.')
+    if interview_type not in {'Technical', 'HR', 'Behavioral', 'Coding', 'Communication'}:
+        raise ValueError('Choose a supported interview type.')
+    if question_count < 5 or question_count > 10:
+        raise ValueError('Choose between 5 and 10 base questions.')
+    if duration not in {15, 30, 45, 60}:
+        raise ValueError('Duration must be 15, 30, 45, or 60 minutes.')
+    return {
+        'difficulty': difficulty,
+        'interview_type': interview_type,
+        'question_count': question_count,
+        'duration_minutes': duration,
+        'skills': str(payload.get('required_skills', '')).strip()[:1500],
+        'qualifications': str(payload.get('qualifications', '')).strip()[:1500],
+        'criteria': str(payload.get('evaluation_criteria', '')).strip()[:1500],
+    }
+
+
+def _ai_interview_question_set(job, config=None):
+    config = config or {}
+    context = '\n'.join((
+        f"Role: {job.title}",
+        f"Interview type: {config.get('interview_type', 'Technical')}",
+        f"Difficulty: {config.get('difficulty', 'Medium')}",
+        f"Required skills: {config.get('skills') or 'Use the skills in the job description.'}",
+        f"Qualifications: {config.get('qualifications') or 'Use the qualifications in the job description.'}",
+    ))
+    question_count = int(config.get('question_count', 8))
+    generated = generate_interview_questions(
+        context, f"{job.description}\n\nInterview instructions:\n{context}",
+        max_retries=2, question_count=question_count,
+    )
     questions = _question_list(generated)
-    if len(questions) < 5:
-        questions = [
-            f'Which technical skills from this {job.title} role have you used in a real project?',
-            'Walk through a difficult technical problem you solved and how you validated the solution.',
-            'How would you test and monitor a change in this role\'s technology stack?',
-            'Describe a trade-off you made between delivery speed, reliability, and maintainability.',
-            'Tell us about a time you explained a technical decision to a non-technical stakeholder.',
-        ]
-    return questions[:10]
+    ai_generated = len(questions) >= question_count
+    if not ai_generated:
+        fallback_by_type = {
+            'HR': [
+                'What interests you about this role and organization?',
+                'Which work environment helps you do your best work?',
+                'How do you prioritize when several deadlines compete?',
+                'Describe how you respond to constructive feedback.',
+                'What motivates you to stay engaged with challenging work?',
+                'What would you like to learn in your next role?',
+                'How do you build trust with a new team?',
+                'Describe a workplace challenge you handled professionally.',
+                'What support helps you succeed during onboarding?',
+                'What questions do you have about the role?',
+            ],
+            'Behavioral': [
+                'Tell me about a difficult goal you achieved and how you approached it.',
+                'Describe a disagreement at work and how you resolved it.',
+                'Tell me about a mistake you made and what you changed afterward.',
+                'Describe a time you had to adapt to a significant change.',
+                'How have you helped a teammate overcome a blocker?',
+                'Give an example of a decision you made with incomplete information.',
+                'Describe a time you received feedback that changed your approach.',
+                'Tell me about a project that did not go as planned.',
+                'How do you stay organized when priorities change?',
+                'Describe a result you are proud of and your contribution to it.',
+            ],
+            'Coding': [
+                'How would you break a complex problem in this role into testable steps?',
+                'Describe how you choose data structures for a performance-sensitive task.',
+                'How do you test edge cases in code you have not written before?',
+                'Explain a trade-off between readability and optimization you have made.',
+                'How do you investigate a defect that cannot be reproduced consistently?',
+                'What review practices help you catch correctness issues?',
+                'How would you safely refactor a heavily used component?',
+                'Describe an algorithm or implementation you improved and why.',
+                'How do you assess the complexity of your solution?',
+                'What would you monitor after deploying a code change?',
+            ],
+            'Communication': [
+                'How do you explain a complex topic to someone unfamiliar with it?',
+                'Describe a time you changed your message for a different audience.',
+                'How do you confirm that shared expectations are understood?',
+                'Tell me about a difficult conversation you handled constructively.',
+                'How do you communicate risks when a deadline is approaching?',
+                'What makes written project updates useful to your teammates?',
+                'Describe how you gather input from people with different perspectives.',
+                'How do you respond when you realize your message was misunderstood?',
+                'Tell me about a presentation or explanation that influenced a decision.',
+                'How do you keep stakeholders informed when plans change?',
+            ],
+        }
+        questions = fallback_by_type.get(config.get('interview_type'), [
+            f'Which skills required for the {job.title} role have you applied in a real project?',
+            'Walk through a challenging problem you solved and how you validated the outcome.',
+            'How do you evaluate trade-offs among reliability, delivery speed, and maintainability?',
+            'Describe a solution you improved after reviewing evidence or feedback.',
+            'How do you test work that has important edge cases?',
+            'What steps do you take when the root cause of an issue is unclear?',
+            'Describe a time you collaborated across roles to deliver a result.',
+            'How do you explain a role-related decision to a non-specialist?',
+            'Which requirement in this job description would you like to discuss further?',
+            'What would you prioritize during your first weeks in this role?',
+        ])
+    return questions[:question_count], ai_generated
+
+
+def _interview_questions(interview):
+    if interview.questions:
+        try:
+            questions = json.loads(interview.questions)
+            if isinstance(questions, list):
+                return _question_list(questions)
+        except (TypeError, ValueError):
+            logging.warning('Interview %s has invalid stored questions.', interview.id)
+    if interview.question_set:
+        try:
+            return _question_list(json.loads(interview.question_set.questions))
+        except (TypeError, ValueError):
+            logging.warning('Interview %s has invalid question-set data.', interview.id)
+    return []
+
+
+def _interview_actual_duration(interview):
+    if interview.started_at and interview.completed_at:
+        elapsed = (interview.completed_at - interview.started_at).total_seconds()
+        return max(1, round(elapsed / 60))
+    return interview.duration_minutes
 
 
 def _is_tech_job(job):
@@ -149,9 +277,15 @@ def _is_tech_job(job):
 def _interview_owner(interview):
     return interview.application.job.user_id == g.user.id
 
+
+def _interview_visible_to_user(interview):
+    job = interview.application.job
+    return g.user.role == 'admin' or job.user_id == g.user.id or job.hiring_manager_id == g.user.id
+
 def _notify_interview(interview, subject, body):
     mail_server = current_app.config.get('MAIL_SERVER')
     if not mail_server or not interview.application.user.email:
+        logging.info('Interview email was not sent because SMTP is not configured.')
         return False
     message = EmailMessage()
     message['Subject'] = subject
@@ -169,6 +303,158 @@ def _notify_interview(interview, subject, body):
     except (OSError, smtplib.SMTPException) as error:
         logging.warning('Interview email notification failed: %s', error)
         return False
+
+
+def _feedback_settings():
+    settings = db.session.get(FeedbackSettings, 1)
+    if settings is None:
+        settings = FeedbackSettings(id=1, anonymous_enabled=False)
+        db.session.add(settings)
+        db.session.commit()
+    return settings
+
+
+def _feedback_staff_can_access(ticket):
+    if g.user.role == 'admin':
+        return True
+    if g.user.role != 'recruiter':
+        return False
+    if ticket.assigned_to_id == g.user.id:
+        return True
+    return bool(ticket.application and ticket.application.job.user_id == g.user.id)
+
+
+def _feedback_staff_query():
+    query = FeedbackTicket.query
+    if g.user.role == 'recruiter':
+        owned_application_ids = db.session.query(Application.id).join(Job).filter(Job.user_id == g.user.id)
+        query = query.filter(
+            db.or_(
+                FeedbackTicket.assigned_to_id == g.user.id,
+                FeedbackTicket.application_id.in_(owned_application_ids),
+            )
+        )
+    return query
+
+
+def _feedback_filtered_query(query):
+    category = request.args.get('category', '').strip()
+    status = request.args.get('status', '').strip()
+    rating = request.args.get('rating', type=int)
+    date_from = request.args.get('date_from', '').strip()
+    date_to = request.args.get('date_to', '').strip()
+    search = request.args.get('search', '').strip()
+    if category in FEEDBACK_CATEGORIES:
+        query = query.filter(FeedbackTicket.category == category)
+    if status in FEEDBACK_STATUSES:
+        query = query.filter(FeedbackTicket.status == status)
+    if rating in {1, 2, 3, 4, 5}:
+        query = query.filter(FeedbackTicket.rating == rating)
+    try:
+        if date_from:
+            query = query.filter(FeedbackTicket.created_at >= datetime.strptime(date_from, '%Y-%m-%d'))
+        if date_to:
+            query = query.filter(FeedbackTicket.created_at < datetime.strptime(date_to, '%Y-%m-%d') + timedelta(days=1))
+    except ValueError:
+        flash('Use valid dates to filter feedback.', 'warning')
+    if search:
+        term = f'%{search}%'
+        query = query.outerjoin(User, FeedbackTicket.user_id == User.id).filter(
+            db.or_(
+                FeedbackTicket.ticket_id.ilike(f'%{search}%'),
+                db.and_(
+                    FeedbackTicket.is_anonymous.is_(False),
+                    db.or_(User.first_name.ilike(term), User.last_name.ilike(term)),
+                ),
+            )
+        )
+    return query.order_by(FeedbackTicket.created_at.desc())
+
+
+def _feedback_metrics(tickets):
+    today = datetime.utcnow().date()
+    month_labels = []
+    month_counts = []
+    for offset in range(5, -1, -1):
+        month_index = today.month - offset
+        year = today.year + (month_index - 1) // 12
+        month = (month_index - 1) % 12 + 1
+        month_labels.append(datetime(year, month, 1).strftime('%b %Y'))
+        month_counts.append(sum(1 for ticket in tickets if ticket.created_at and ticket.created_at.year == year and ticket.created_at.month == month))
+    category_counts = {
+        category: sum(1 for ticket in tickets if ticket.category == category)
+        for category in sorted(FEEDBACK_CATEGORIES)
+    }
+    return {
+        'total': len(tickets),
+        'average_rating': round(sum(ticket.rating for ticket in tickets) / len(tickets), 1) if tickets else 0,
+        'positive': sum(1 for ticket in tickets if ticket.rating >= 4),
+        'neutral': sum(1 for ticket in tickets if ticket.rating == 3),
+        'negative': sum(1 for ticket in tickets if ticket.rating <= 2),
+        'resolved': sum(1 for ticket in tickets if ticket.status == 'Resolved'),
+        'pending': sum(1 for ticket in tickets if ticket.status != 'Resolved'),
+        'category_counts': category_counts,
+        'month_labels': month_labels,
+        'month_counts': month_counts,
+    }
+
+
+def _send_feedback_email(address, subject, body):
+    mail_server = current_app.config.get('MAIL_SERVER')
+    if not mail_server or not address:
+        logging.info('Feedback email notification was not sent because SMTP is not configured.')
+        return False
+    message = EmailMessage()
+    message['Subject'] = subject
+    message['From'] = current_app.config.get('MAIL_FROM', 'no-reply@localhost')
+    message['To'] = address
+    message.set_content(body)
+    try:
+        with smtplib.SMTP(mail_server, current_app.config.get('MAIL_PORT', 587), timeout=8) as smtp:
+            if current_app.config.get('MAIL_USE_TLS', True):
+                smtp.starttls()
+            if current_app.config.get('MAIL_USERNAME'):
+                smtp.login(current_app.config['MAIL_USERNAME'], current_app.config.get('MAIL_PASSWORD', ''))
+            smtp.send_message(message)
+        return True
+    except (OSError, smtplib.SMTPException) as error:
+        logging.warning('Feedback email notification failed: %s', error)
+        return False
+
+
+def _notify_feedback_staff(ticket, update=False):
+    recipients = set(User.query.filter_by(role='admin', is_active=True).with_entities(User.email).all())
+    if ticket.application:
+        recruiter = ticket.application.job.recruiter
+        if recruiter and recruiter.is_active:
+            recipients.add((recruiter.email,))
+    else:
+        recipients.update(User.query.filter_by(role='recruiter', is_active=True).with_entities(User.email).all())
+    name = 'Anonymous student' if ticket.is_anonymous else (
+        f'{ticket.student.first_name} {ticket.student.last_name}' if ticket.student else 'Student'
+    )
+    for (address,) in recipients:
+        _send_feedback_email(
+            address,
+            f"{'Student updated' if update else 'New student feedback'}: {ticket.ticket_id}",
+            f'{name} {"added a comment to" if update else "submitted"} {ticket.category} feedback rated {ticket.rating}/5.\n'
+            f'Subject: {ticket.subject}\nTicket: {ticket.ticket_id}',
+        )
+
+
+def _notify_feedback_student(ticket, subject, body):
+    if ticket.student and ticket.student.email:
+        _send_feedback_email(ticket.student.email, subject, body)
+
+
+def _feedback_attachment_path(ticket):
+    if not ticket.attachment_name:
+        abort(404)
+    filename = os.path.basename(ticket.attachment_name)
+    if filename != ticket.attachment_name or not re.fullmatch(r'[a-f0-9]{32}\.[a-z0-9]{1,8}', filename):
+        abort(404)
+    return os.path.join(current_app.config['FEEDBACK_UPLOAD_FOLDER'], filename)
+
 
 def _parse_interview_payload(payload, existing=None):
     required = ('application_id', 'interviewer_id', 'interview_type', 'interview_round', 'date', 'time')
@@ -213,6 +499,8 @@ def role_required(*allowed_roles):
                     return redirect(url_for('main.student_jobs'))
                 if g.user.role == 'recruiter':
                     return redirect(url_for('main.dashboard'))
+                if g.user.role == 'hiring_manager':
+                    return redirect(url_for('main.hiring_manager_dashboard'))
                 return redirect(url_for('main.admin_dashboard'))
             return func(*args, **kwargs)
         return wrapper
@@ -238,6 +526,8 @@ def home():
         return redirect(url_for('main.student_jobs'))
     if g.user.role == 'admin':
         return redirect(url_for('main.admin_dashboard'))
+    if g.user.role == 'hiring_manager':
+        return redirect(url_for('main.hiring_manager_dashboard'))
     return redirect(url_for('main.dashboard'))
 
 @main.route('/sign', methods=['GET', 'POST'])
@@ -249,7 +539,7 @@ def auth():
             first_name = request.form['first_name']
             last_name = request.form['last_name']
             role = request.form.get('role', 'recruiter').strip().lower() or 'recruiter'
-            if role not in {'student', 'recruiter'}:
+            if role not in {'student', 'recruiter', 'hiring_manager'}:
                 role = 'recruiter'
             company_name = request.form.get('company_name', '').strip() or ('Student' if role == 'student' else 'Recruiter')
             email = request.form['email']
@@ -303,9 +593,11 @@ def auth():
                 session['user_id'] = user.id
                 flash('Signin successful!', 'success')
                 if getattr(user, 'role', 'recruiter') == 'student':
-                    return redirect(url_for('main.student_jobs'))
+                    return redirect(url_for('main.student_dashboard'))
                 if getattr(user, 'role', 'recruiter') == 'admin':
                     return redirect(url_for('main.admin_dashboard'))
+                if getattr(user, 'role', 'recruiter') == 'hiring_manager':
+                    return redirect(url_for('main.hiring_manager_dashboard'))
                 return redirect(url_for('main.dashboard'))
             else:
                 flash('Invalid email or password.', 'danger')
@@ -332,7 +624,7 @@ def admin_dashboard():
     user_type = request.args.get('user_type', 'all')
     edit_user_id = request.args.get('edit_user_id', type=int)
     users_query = User.query
-    if user_type in {'student', 'recruiter', 'admin'}:
+    if user_type in {'student', 'recruiter', 'hiring_manager', 'admin'}:
         users_query = users_query.filter_by(role=user_type)
     if search:
         term = f'%{search}%'
@@ -379,8 +671,21 @@ def admin_save_user():
     user.birthday = request.form['birthday'].strip()
     user.company_name = request.form.get('company_name', '').strip() or ('Student' if request.form.get('role') == 'student' else 'Recruiter')
     user.role = request.form.get('role', 'student').strip()
-    user.password = request.form.get('password', '').strip() or getattr(user, 'password', 'changeme')
+    if user.role not in {'student', 'recruiter', 'hiring_manager', 'admin'}:
+        flash('Choose a valid user role.', 'danger')
+        return redirect(url_for('main.admin_dashboard', section='users'))
+    existing = User.query.filter(User.email == user.email, User.id != getattr(user, 'id', 0)).first()
+    if existing:
+        flash('Another account already uses this email.', 'danger')
+        return redirect(url_for('main.admin_dashboard', section='users'))
+    new_password = request.form.get('password', '').strip()
+    if new_password:
+        user.password = generate_password_hash(new_password)
+    elif not user_id:
+        user.password = generate_password_hash('changeme')
     user.is_active = True
+    if user.role != 'hiring_manager' and getattr(user, 'id', None):
+        Job.query.filter_by(hiring_manager_id=user.id).update({'hiring_manager_id': None})
     if not user_id:
         db.session.add(user)
     db.session.commit()
@@ -406,12 +711,14 @@ def admin_toggle_user(user_id):
 def admin_update_role(user_id):
     user = _admin_user_or_404(user_id)
     role = request.form.get('role', '').strip().lower()
-    if role not in {'student', 'recruiter', 'admin'}:
+    if role not in {'student', 'recruiter', 'hiring_manager', 'admin'}:
         flash('Invalid role selected.', 'danger')
     elif user.id == g.user.id and role != 'admin':
         flash('You cannot demote your own admin account.', 'warning')
     else:
         user.role = role
+        if role != 'hiring_manager':
+            Job.query.filter_by(hiring_manager_id=user.id).update({'hiring_manager_id': None})
         db.session.commit()
         flash('User role updated.', 'success')
     return redirect(url_for('main.admin_dashboard', section='users'))
@@ -424,8 +731,23 @@ def admin_delete_user(user_id):
     if user.id == g.user.id:
         flash('You cannot delete your own admin account.', 'warning')
         return redirect(url_for('main.admin_dashboard', section='users'))
-    Application.query.filter_by(user_id=user.id).delete(synchronize_session=False)
-    Job.query.filter_by(user_id=user.id).delete(synchronize_session=False)
+    Job.query.filter_by(hiring_manager_id=user.id).update({'hiring_manager_id': None})
+    FeedbackTicket.query.filter_by(user_id=user.id).update({'user_id': None})
+    FeedbackTicket.query.filter_by(assigned_to_id=user.id).update({'assigned_to_id': None})
+    FeedbackResponse.query.filter_by(author_id=user.id).update({'author_id': None})
+    applications = Application.query.filter_by(user_id=user.id).all()
+    for application in applications:
+        FeedbackTicket.query.filter_by(application_id=application.id).update({'application_id': None})
+        Interview.query.filter_by(application_id=application.id).delete(synchronize_session=False)
+        db.session.delete(application)
+    for job in Job.query.filter_by(user_id=user.id).all():
+        job_applications = Application.query.filter_by(job_id=job.id).all()
+        for application in job_applications:
+            FeedbackTicket.query.filter_by(application_id=application.id).update({'application_id': None})
+            Interview.query.filter_by(application_id=application.id).delete(synchronize_session=False)
+            db.session.delete(application)
+        InterviewQuestionSet.query.filter_by(job_id=job.id).delete(synchronize_session=False)
+        db.session.delete(job)
     db.session.delete(user)
     db.session.commit()
     flash('User and directly owned records deleted.', 'success')
@@ -473,7 +795,11 @@ def admin_job_action(job_id):
     if action == 'toggle':
         job.is_open = not job.is_open
     elif action == 'delete':
-        Application.query.filter_by(job_id=job.id).delete(synchronize_session=False)
+        applications = Application.query.filter_by(job_id=job.id).all()
+        for application in applications:
+            Interview.query.filter_by(application_id=application.id).delete(synchronize_session=False)
+            db.session.delete(application)
+        InterviewQuestionSet.query.filter_by(job_id=job.id).delete(synchronize_session=False)
         db.session.delete(job)
     elif action == 'edit':
         job.title = request.form.get('title', job.title).strip() or job.title
@@ -489,10 +815,21 @@ def admin_job_action(job_id):
 def student_dashboard():
     applications = Application.query.join(Job).filter(Application.user_id == g.user.id).order_by(Application.timestamp.desc()).all()
     jobs = Job.query.filter_by(is_open=True).order_by(Job.date_posted.desc()).limit(3).all()
-    counts = {status: sum(1 for item in applications if item.status == status) for status in ('Applied', 'Shortlisted', 'Interview', 'Rejected')}
+    feedback_tickets = FeedbackTicket.query.filter_by(user_id=g.user.id).all()
+    counts = {
+        'Applied': sum(1 for item in applications if item.status == 'Applied'),
+        'Shortlisted': sum(1 for item in applications if item.status in {'Under Review', 'Pending', 'Shortlisted'}),
+        'Interview': sum(1 for item in applications if item.status in {'Interview', 'In Review'}),
+        'Rejected': sum(1 for item in applications if item.status == 'Rejected'),
+    }
+    feedback_counts = {
+        'total': len(feedback_tickets),
+        'pending': sum(1 for ticket in feedback_tickets if ticket.status != 'Resolved'),
+        'resolved': sum(1 for ticket in feedback_tickets if ticket.status == 'Resolved'),
+    }
     profile_values = (g.user.bio, g.user.skills, g.user.education, g.user.cv_file, g.user.profile_photo)
     completeness = round(sum(bool(value) for value in profile_values) / len(profile_values) * 100)
-    return render_template('student_dashboard.html', applications=applications[:5], recommended_jobs=jobs, counts=counts, completeness=completeness)
+    return render_template('student_dashboard.html', applications=applications[:5], recommended_jobs=jobs, counts=counts, completeness=completeness, feedback_counts=feedback_counts)
 
 @main.route('/student/jobs')
 @role_required('student')
@@ -628,6 +965,320 @@ def student_applications():
     applications = query.all()
     return render_template('student_applications.html', applications=applications, status_options=sorted(APPLICATION_STATUSES), selected_status=status_filter, selected_sort=sort)
 
+
+@main.route('/student/interviews')
+@role_required('student')
+def student_interviews():
+    interviews = (Interview.query.join(Application)
+                  .filter(Application.user_id == g.user.id, Interview.question_set_id.isnot(None))
+                  .order_by(Interview.scheduled_at.desc(), Interview.created_at.desc()).all())
+    reports = {}
+    for interview in interviews:
+        try:
+            reports[interview.id] = json.loads(interview.evaluation_report or '{}')
+        except (TypeError, ValueError):
+            reports[interview.id] = {}
+    return render_template('student_interviews.html', interviews=interviews, reports=reports)
+
+
+@main.route('/student/feedback', methods=['GET', 'POST'])
+@role_required('student')
+def student_feedback():
+    settings = _feedback_settings()
+    applications = (Application.query.join(Job)
+                    .filter(Application.user_id == g.user.id)
+                    .order_by(Application.timestamp.desc()).all())
+    if request.method == 'POST':
+        category = request.form.get('category', '').strip()
+        subject = request.form.get('subject', '').strip()
+        details = request.form.get('details', '').strip()
+        rating = request.form.get('rating', type=int)
+        application_value = request.form.get('application_id', '').strip()
+        application = None
+        if application_value:
+            if not re.fullmatch(r'\d{1,10}', application_value):
+                flash('Choose one of your applications or leave it blank.', 'danger')
+                return redirect(url_for('main.student_feedback'))
+            application = Application.query.filter_by(
+                id=int(application_value),
+                user_id=g.user.id,
+            ).first()
+            if application is None:
+                flash('Choose one of your applications or leave it blank.', 'danger')
+                return redirect(url_for('main.student_feedback'))
+        if category not in FEEDBACK_CATEGORIES:
+            flash('Choose a feedback category.', 'danger')
+            return redirect(url_for('main.student_feedback'))
+        if rating not in {1, 2, 3, 4, 5}:
+            flash('Select a rating from 1 to 5 stars.', 'danger')
+            return redirect(url_for('main.student_feedback'))
+        if not subject or len(subject) > 160 or len(details) < 10 or len(details) > 5000:
+            flash('Enter a subject (up to 160 characters) and feedback between 10 and 5,000 characters.', 'danger')
+            return redirect(url_for('main.student_feedback'))
+        anonymous_requested = request.form.get('is_anonymous') == 'on'
+        if anonymous_requested and not settings.anonymous_enabled:
+            flash('Anonymous feedback is not currently enabled.', 'danger')
+            return redirect(url_for('main.student_feedback'))
+
+        upload = request.files.get('attachment')
+        attachment_name = None
+        if upload and upload.filename:
+            safe_name = secure_filename(upload.filename)
+            extension = safe_name.rsplit('.', 1)[-1].lower() if '.' in safe_name else ''
+            if not safe_name or extension not in FEEDBACK_ATTACHMENT_EXTENSIONS:
+                flash('Attach a PDF, PNG, JPG, WEBP, or TXT file.', 'danger')
+                return redirect(url_for('main.student_feedback'))
+            file_bytes = upload.stream.read(current_app.config['FEEDBACK_MAX_ATTACHMENT_BYTES'] + 1)
+            if len(file_bytes) > current_app.config['FEEDBACK_MAX_ATTACHMENT_BYTES']:
+                flash('Attachments must be 5 MB or smaller.', 'danger')
+                return redirect(url_for('main.student_feedback'))
+            attachment_name = f'{uuid.uuid4().hex}.{extension}'
+            attachment_path = os.path.join(current_app.config['FEEDBACK_UPLOAD_FOLDER'], attachment_name)
+            with open(attachment_path, 'wb') as attachment_file:
+                attachment_file.write(file_bytes)
+
+        ticket = FeedbackTicket(
+            user_id=g.user.id,
+            application_id=application.id if application else None,
+            category=category,
+            rating=rating,
+            subject=subject,
+            details=details,
+            is_anonymous=anonymous_requested,
+            attachment_name=attachment_name,
+        )
+        db.session.add(ticket)
+        try:
+            db.session.commit()
+        except SQLAlchemyError:
+            db.session.rollback()
+            if attachment_name:
+                try:
+                    os.remove(attachment_path)
+                except FileNotFoundError:
+                    pass
+            current_app.logger.exception('Could not save student feedback.')
+            flash('We could not save your feedback right now. Please try again.', 'danger')
+            return redirect(url_for('main.student_feedback'))
+        _notify_feedback_staff(ticket)
+        _notify_feedback_student(
+            ticket,
+            f'Feedback received: {ticket.ticket_id}',
+            f'Your feedback has been received. Your ticket ID is {ticket.ticket_id}. '
+            'You can follow its status and replies in Feedback & Support.',
+        )
+        flash(f'Feedback submitted successfully. Your ticket ID is {ticket.ticket_id}.', 'success')
+        return redirect(url_for('main.student_feedback'))
+
+    tickets = (FeedbackTicket.query.filter_by(user_id=g.user.id)
+               .order_by(FeedbackTicket.created_at.desc()).all())
+    feedback_counts = {
+        'total': len(tickets),
+        'pending': sum(1 for ticket in tickets if ticket.status != 'Resolved'),
+        'resolved': sum(1 for ticket in tickets if ticket.status == 'Resolved'),
+    }
+    return render_template(
+        'student_feedback.html',
+        tickets=tickets,
+        applications=applications,
+        applications_json={str(item.id): item.job.title for item in applications},
+        feedback_counts=feedback_counts,
+        categories=sorted(FEEDBACK_CATEGORIES),
+        anonymous_enabled=settings.anonymous_enabled,
+    )
+
+
+@main.route('/student/feedback/<int:feedback_id>', methods=['GET', 'POST'])
+@role_required('student')
+def student_feedback_ticket(feedback_id):
+    ticket = FeedbackTicket.query.get_or_404(feedback_id)
+    if ticket.user_id != g.user.id:
+        abort(404)
+    if request.method == 'POST':
+        if ticket.status == 'Resolved':
+            flash('This ticket is resolved and cannot accept additional comments.', 'warning')
+            return redirect(url_for('main.student_feedback_ticket', feedback_id=ticket.id))
+        body = request.form.get('body', '').strip()
+        if not body or len(body) > 5000:
+            flash('Enter a comment of up to 5,000 characters.', 'danger')
+            return redirect(url_for('main.student_feedback_ticket', feedback_id=ticket.id))
+        db.session.add(FeedbackResponse(ticket_id=ticket.id, author_id=g.user.id, body=body))
+        ticket.updated_at = datetime.utcnow()
+        db.session.commit()
+        _notify_feedback_staff(ticket, update=True)
+        flash('Your comment was added to the ticket.', 'success')
+        return redirect(url_for('main.student_feedback_ticket', feedback_id=ticket.id))
+    responses = [response for response in ticket.responses if not response.is_internal]
+    return render_template('feedback_ticket.html', ticket=ticket, responses=responses, is_staff=False)
+
+
+@main.route('/feedback/<int:feedback_id>/attachment')
+@role_required('student', 'recruiter', 'admin')
+def feedback_attachment(feedback_id):
+    ticket = FeedbackTicket.query.get_or_404(feedback_id)
+    if g.user.role == 'student':
+        if ticket.user_id != g.user.id:
+            abort(404)
+    elif not _feedback_staff_can_access(ticket):
+        abort(404)
+    path = _feedback_attachment_path(ticket)
+    if not os.path.isfile(path):
+        abort(404)
+    extension = ticket.attachment_name.rsplit('.', 1)[-1]
+    return send_file(path, mimetype='application/octet-stream', as_attachment=True,
+                     download_name=f'{ticket.ticket_id}-attachment.{extension}')
+
+
+@main.route('/staff/feedback', methods=['GET'])
+@role_required('admin', 'recruiter')
+def staff_feedback():
+    query = _feedback_filtered_query(_feedback_staff_query())
+    tickets = query.all()
+    accessible_tickets = _feedback_staff_query().all()
+    staff = (User.query.filter(User.role.in_({'admin', 'recruiter'}), User.is_active.is_(True))
+             .order_by(User.first_name.asc(), User.last_name.asc()).all()) if g.user.role == 'admin' else [g.user]
+    return render_template(
+        'staff_feedback.html',
+        tickets=tickets,
+        metrics=_feedback_metrics(accessible_tickets),
+        categories=sorted(FEEDBACK_CATEGORIES),
+        statuses=sorted(FEEDBACK_STATUSES),
+        filters=request.args,
+        staff=staff,
+        anonymous_enabled=_feedback_settings().anonymous_enabled,
+    )
+
+
+@main.route('/staff/feedback/<int:feedback_id>')
+@role_required('admin', 'recruiter')
+def staff_feedback_ticket(feedback_id):
+    ticket = FeedbackTicket.query.get_or_404(feedback_id)
+    if not _feedback_staff_can_access(ticket):
+        abort(404)
+    staff = (User.query.filter(User.role.in_({'admin', 'recruiter'}), User.is_active.is_(True))
+             .order_by(User.first_name.asc(), User.last_name.asc()).all()) if g.user.role == 'admin' else [g.user]
+    return render_template('feedback_ticket.html', ticket=ticket, responses=ticket.responses, is_staff=True, staff=staff)
+
+
+@main.route('/staff/feedback/<int:feedback_id>/update', methods=['POST'])
+@role_required('admin', 'recruiter')
+def update_feedback_ticket(feedback_id):
+    ticket = FeedbackTicket.query.get_or_404(feedback_id)
+    if not _feedback_staff_can_access(ticket):
+        abort(404)
+    action = request.form.get('action', '').strip()
+    if action == 'update':
+        status = request.form.get('status', '').strip()
+        assignee_value = request.form.get('assigned_to_id', '').strip()
+        if status not in FEEDBACK_STATUSES:
+            flash('Choose a valid ticket status.', 'danger')
+            return redirect(url_for('main.staff_feedback_ticket', feedback_id=ticket.id))
+        if g.user.role == 'recruiter':
+            if assignee_value not in {'', str(g.user.id)}:
+                abort(403)
+            if assignee_value == str(g.user.id):
+                ticket.assigned_to_id = g.user.id
+            elif ticket.assigned_to_id == g.user.id:
+                ticket.assigned_to_id = None
+        elif assignee_value:
+            assignee = User.query.filter(
+                User.id == (int(assignee_value) if assignee_value.isdigit() else -1),
+                User.role.in_({'admin', 'recruiter'}),
+                User.is_active.is_(True),
+            ).first()
+            if not assignee:
+                flash('Choose an active administrator or recruiter.', 'danger')
+                return redirect(url_for('main.staff_feedback_ticket', feedback_id=ticket.id))
+            ticket.assigned_to_id = assignee.id
+        else:
+            ticket.assigned_to_id = None
+        was_resolved = ticket.status == 'Resolved'
+        ticket.status = status
+        ticket.resolved_at = datetime.utcnow() if status == 'Resolved' else None
+        ticket.updated_at = datetime.utcnow()
+        db.session.commit()
+        if status == 'Resolved' and not was_resolved:
+            _notify_feedback_student(
+                ticket,
+                f'Feedback ticket resolved: {ticket.ticket_id}',
+                f'Your feedback ticket {ticket.ticket_id} has been marked as resolved. '
+                'Sign in to Feedback & Support to review the ticket.',
+            )
+        flash('Feedback ticket updated.', 'success')
+    elif action in {'reply', 'internal_note'}:
+        body = request.form.get('body', '').strip()
+        if not body or len(body) > 5000:
+            flash('Enter a response of up to 5,000 characters.', 'danger')
+            return redirect(url_for('main.staff_feedback_ticket', feedback_id=ticket.id))
+        if ticket.status == 'Resolved' and action == 'reply':
+            flash('Reopen the ticket before sending a public reply.', 'warning')
+            return redirect(url_for('main.staff_feedback_ticket', feedback_id=ticket.id))
+        internal = action == 'internal_note'
+        db.session.add(FeedbackResponse(
+            ticket_id=ticket.id,
+            author_id=g.user.id,
+            body=body,
+            is_internal=internal,
+        ))
+        ticket.updated_at = datetime.utcnow()
+        db.session.commit()
+        if not internal:
+            _notify_feedback_student(
+                ticket,
+                f'New response to feedback ticket {ticket.ticket_id}',
+                f'The recruitment team responded to your ticket {ticket.ticket_id}. '
+                'Sign in to Feedback & Support to read the response.',
+            )
+        flash('Internal note saved.' if internal else 'Reply sent to the student.', 'success')
+    else:
+        abort(400)
+    return redirect(url_for('main.staff_feedback_ticket', feedback_id=ticket.id))
+
+
+@main.route('/staff/feedback/export.csv')
+@role_required('admin', 'recruiter')
+def export_feedback_csv():
+    tickets = _feedback_filtered_query(_feedback_staff_query()).all()
+    output = StringIO()
+    writer = csv.writer(output)
+    writer.writerow(['Ticket ID', 'Student', 'Email', 'Category', 'Rating', 'Subject', 'Details', 'Application ID', 'Job', 'Status', 'Assigned To', 'Submitted At', 'Resolved At'])
+    def safe_cell(value):
+        text_value = str(value or '')
+        return "'" + text_value if text_value.lstrip().startswith(('=', '+', '-', '@', '\t', '\r')) else text_value
+    for ticket in tickets:
+        student_name = 'Anonymous' if ticket.is_anonymous else (
+            f'{ticket.student.first_name} {ticket.student.last_name}' if ticket.student else 'Account deleted'
+        )
+        writer.writerow([
+            safe_cell(ticket.ticket_id),
+            safe_cell(student_name),
+            safe_cell('Hidden' if ticket.is_anonymous else (ticket.student.email if ticket.student else '')),
+            safe_cell(ticket.category),
+            ticket.rating,
+            safe_cell(ticket.subject),
+            safe_cell(ticket.details),
+            ticket.application_id or '',
+            safe_cell(ticket.application.job.title if ticket.application else ''),
+            safe_cell(ticket.status),
+            safe_cell(f'{ticket.assignee.first_name} {ticket.assignee.last_name}' if ticket.assignee else ''),
+            ticket.created_at.isoformat() if ticket.created_at else '',
+            ticket.resolved_at.isoformat() if ticket.resolved_at else '',
+        ])
+    output.seek(0)
+    return send_file(BytesIO(output.getvalue().encode('utf-8-sig')), mimetype='text/csv',
+                     as_attachment=True, download_name='student-feedback.csv')
+
+
+@main.route('/staff/feedback/settings/anonymous', methods=['POST'])
+@role_required('admin')
+def update_feedback_settings():
+    settings = _feedback_settings()
+    settings.anonymous_enabled = request.form.get('anonymous_enabled') == 'on'
+    db.session.commit()
+    flash(f"Anonymous feedback is now {'enabled' if settings.anonymous_enabled else 'disabled'}.", 'success')
+    return redirect(url_for('main.staff_feedback'))
+
+
 @main.route('/student/application/<int:application_id>')
 @role_required('student')
 def student_application_detail(application_id):
@@ -732,7 +1383,7 @@ def recruiter_applications(forced_job_id=None):
         sort = 'date'
         query = query.order_by(Application.timestamp.desc())
     applications = query.all()
-    breakdown = {item: sum(1 for application in applications if ('Offered' if application.status == 'Accepted' else ('Under Review' if application.status == 'Pending' else application.status)) == item) for item in ('Applied', 'Under Review', 'Interview', 'Offered', 'Rejected')}
+    breakdown = {item: sum(1 for application in applications if ('Offered' if application.status == 'Accepted' else ('Under Review' if application.status == 'Pending' else application.status)) == item) for item in ('Applied', 'Under Review', 'Interview', 'Shortlisted', 'Next Round', 'Offered', 'Rejected')}
     return render_template('recruiter_applications.html', applications=applications, jobs=jobs, selected_job=job_id, selected_status=status, selected_sort=sort, breakdown=breakdown)
 
 
@@ -829,8 +1480,17 @@ def student_interview(application_id):
         flash('Interview access not yet granted by the recruiter.', 'warning')
         return redirect(url_for('main.student_application_detail', application_id=application.id))
 
-    interview = (Interview.query.filter(Interview.application_id == application.id)
-                 .order_by(Interview.created_at.desc()).first())
+    requested_interview_id = request.args.get('interview_id', type=int)
+    if request.method == 'POST':
+        requested_interview_id = request.form.get('interview_id', type=int) or requested_interview_id
+    interview_query = (Interview.query.filter(Interview.application_id == application.id)
+                      .filter(Interview.interview_type.in_({'AI Interview', 'AI'}))
+                      .filter(Interview.question_set_id.isnot(None)))
+    interview = (
+        interview_query.filter_by(id=requested_interview_id).first_or_404()
+        if requested_interview_id
+        else interview_query.order_by(Interview.created_at.desc()).first()
+    )
 
     if interview is None:
         resume_path = os.path.join(current_app.config['UPLOAD_FOLDER_CV'], application.submitted_resume) if application.submitted_resume else None
@@ -870,32 +1530,82 @@ def student_interview(application_id):
             status='In Progress',
             started_at=datetime.utcnow(),
             access_granted_at=datetime.utcnow(),
+            questions=json.dumps(cleaned_questions[:8]),
+            config=json.dumps({'difficulty': 'Medium', 'interview_type': 'Technical', 'criteria': ''}),
         )
         db.session.add(interview)
         db.session.commit()
 
     if _interview_access_value(application) == 'completed':
-        return render_template('student_interview.html', application=application, interview=interview, questions=json.loads(interview.question_set.questions) if interview.question_set else [], locked=True, responses=json.loads(interview.responses or '{}'), completed=True)
+        try:
+            evaluation_report = json.loads(interview.evaluation_report or '{}')
+        except (TypeError, ValueError):
+            evaluation_report = {}
+        return render_template('student_interview.html', application=application, interview=interview, questions=_interview_questions(interview), locked=True, responses=json.loads(interview.responses or '{}'), completed=True, remaining_seconds=0, evaluation_report=evaluation_report)
+
+    if interview.status in {'Invited', 'Scheduled', 'Rescheduled'} and interview.started_at is None:
+        interview.status = 'In Progress'
+        interview.started_at = datetime.utcnow()
+        db.session.commit()
 
     if request.method == 'POST':
-        questions = json.loads(interview.question_set.questions) if interview.question_set else []
-        current_index = int(request.form.get('question_index', 0))
+        questions = _interview_questions(interview)
+        try:
+            current_index = int(request.form.get('question_index', -1))
+        except (TypeError, ValueError):
+            abort(400)
+        responses = json.loads(interview.responses or '{}') if interview.responses else {}
+        expected_index = len(responses)
+        if current_index < 0 or current_index >= len(questions) or current_index != expected_index:
+            abort(400, description='Interview answers must be submitted in order.')
         submitted_answer = request.form.get('answer', '').strip()
-        existing_answers = json.loads(interview.responses or '{}') if interview.responses else {}
 
-        if not submitted_answer:
+        time_expired = bool(
+            interview.started_at
+            and datetime.utcnow() >= interview.started_at + timedelta(minutes=interview.duration_minutes)
+        )
+        if not submitted_answer and not time_expired:
             flash('Please provide a response before continuing.', 'warning')
-            return render_template('student_interview.html', application=application, interview=interview, questions=questions, locked=False, responses=existing_answers, current_index=current_index, can_submit=False)
+            return render_template('student_interview.html', application=application, interview=interview, questions=questions, locked=False, responses=responses, current_index=current_index, can_submit=False, remaining_seconds=interview.duration_minutes * 60)
 
-        existing_answers[str(current_index)] = submitted_answer
-        interview.responses = json.dumps(existing_answers)
+        responses[str(current_index)] = submitted_answer
+        interview.responses = json.dumps(responses)
         interview.status = 'In Progress'
         interview.started_at = interview.started_at or datetime.utcnow()
         db.session.commit()
 
+        is_last_question = current_index + 1 >= len(questions) or time_expired
+        if is_last_question and not time_expired and interview.follow_up_count < 2:
+            try:
+                interview_config = json.loads(interview.config or '{}')
+            except (TypeError, ValueError):
+                interview_config = {}
+            followup_context = (
+                f"{application.job.title}\n{application.job.description}\n"
+                f"Required skills: {interview_config.get('skills', '')}\n"
+                f"Qualifications: {interview_config.get('qualifications', '')}"
+            )
+            followup = generate_interview_followup(
+                questions[current_index], submitted_answer, followup_context
+            )
+            if followup and followup not in questions:
+                questions.append(followup)
+                interview.questions = json.dumps(questions)
+                interview.follow_up_count += 1
+                db.session.commit()
         if current_index + 1 < len(questions):
-            return redirect(url_for('main.student_interview', application_id=application.id, question_index=current_index + 1))
+            return redirect(url_for('main.student_interview', application_id=application.id, interview_id=interview.id))
 
+        try:
+            config = json.loads(interview.config or '{}')
+        except (TypeError, ValueError):
+            config = {}
+        evaluation_context = '\n'.join((
+            application.job.title,
+            application.job.description,
+            f"Required skills: {config.get('skills', '')}",
+            f"Qualifications: {config.get('qualifications', '')}",
+        ))
         scores = {}
         evaluation_data = {}
         for idx, question in enumerate(questions):
@@ -910,12 +1620,37 @@ def student_interview(application_id):
                         resume_text = extract_resume_text(resume_path)
                     except Exception:
                         resume_text = ''
-            result = evaluate_interview_response(question, answer, application.job.description, resume_text)
+            result = evaluate_interview_response(question, answer, evaluation_context, resume_text)
             scores[str(idx)] = result['score']
             evaluation_data[str(idx)] = {'question': question, 'answer': answer, 'score': result['score'], 'feedback': result['feedback']}
 
+        transcript = [
+            {'question': questions[idx], 'answer': responses.get(str(idx), '')}
+            for idx in range(len(questions)) if responses.get(str(idx), '').strip()
+        ]
+        report = evaluate_interview_transcript(
+            json.dumps(transcript, ensure_ascii=False), evaluation_context,
+            config.get('criteria', ''),
+        )
+        if report is None:
+            average = round((sum(scores.values()) / len(scores)) * 10) if scores else 0
+            report = {
+                'overall_score': average,
+                'technical_knowledge': average,
+                'communication': average,
+                'problem_solving': average,
+                'confidence': average,
+                'job_compatibility': average,
+                'strengths': [],
+                'weaknesses': ['AI evaluation service was unavailable; manual review is recommended.'],
+                'summary': 'Provisional score based on per-answer evaluations. Detailed AI evaluation could not be completed.',
+                'recommendation': 'Strongly Recommended' if average >= 80 else 'Recommended' if average >= 65 else 'Not Recommended',
+                'source': 'provisional',
+            }
+        interview.evaluation_report = json.dumps(report)
+        interview.recommendation = report['recommendation']
         interview.ai_scores = json.dumps(scores)
-        interview.responses = json.dumps(existing_answers)
+        interview.responses = json.dumps(responses)
         interview.overall_score = round(sum(scores.values()) / len(scores), 1) if scores else 0
         interview.status = 'Completed'
         interview.completed_at = datetime.utcnow()
@@ -928,22 +1663,34 @@ def student_interview(application_id):
             'user_id': str(g.user.id),
             'job_id': str(application.job_id),
             'interview_status': 'completed',
-            'responses': existing_answers,
+            'responses': responses,
             'scores': scores,
             'ai_feedback': evaluation_data,
             'overall_score': round(sum(scores.values()) / len(scores), 1) if scores else 0,
+            'evaluation_report': report,
         })
         flash('AI interview completed successfully. Your recruiter can now review the score and transcript.', 'success')
-        return redirect(url_for('main.student_interview', application_id=application.id))
+        return redirect(url_for('main.student_interview', application_id=application.id, interview_id=interview.id))
 
-    questions = json.loads(interview.question_set.questions) if interview.question_set else []
+    questions = _interview_questions(interview)
     responses = json.loads(interview.responses or '{}') if interview.responses else {}
-    current_index = int(request.args.get('question_index', 0)) if request.args.get('question_index') else 0
+    current_index = len(responses)
     if current_index >= len(questions):
         current_index = max(0, len(questions) - 1)
+    remaining_seconds = interview.duration_minutes * 60
+    if interview.started_at:
+        remaining_seconds = max(
+            0, interview.duration_minutes * 60 - int((datetime.utcnow() - interview.started_at).total_seconds())
+        )
     if interview.status == 'Completed':
-        return render_template('student_interview.html', application=application, interview=interview, questions=questions, locked=True, responses=responses, current_index=0, completed=True)
-    return render_template('student_interview.html', application=application, interview=interview, questions=questions, locked=False, responses=responses, current_index=current_index, can_submit=False)
+        try:
+            evaluation_report = json.loads(interview.evaluation_report or '{}')
+        except (TypeError, ValueError):
+            evaluation_report = {}
+        return render_template('student_interview.html', application=application, interview=interview, questions=questions, locked=True, responses=responses, current_index=0, completed=True, evaluation_report=evaluation_report)
+    if remaining_seconds == 0 and interview.started_at:
+        flash('The interview time limit has elapsed. Submit the current answer to complete the interview.', 'warning')
+    return render_template('student_interview.html', application=application, interview=interview, questions=questions, locked=False, responses=responses, current_index=current_index, can_submit=False, remaining_seconds=remaining_seconds)
 
 @main.route('/student/profile', methods=['GET', 'POST'])
 @role_required('student')
@@ -985,11 +1732,8 @@ def student_profile():
     return render_template('student_profile.html', user=g.user)
 
 @main.route('/create_job', methods=['GET', 'POST'])
+@role_required('recruiter')
 def create_job():
-    if g.user is None:
-        flash('You need to sign in first.', 'danger')
-        return redirect(url_for('main.auth'))
-
     if request.method == 'POST':
         title = request.form.get('title', '').strip()
         location = request.form.get('location', '').strip()
@@ -998,6 +1742,13 @@ def create_job():
         salary = request.form.get('salary', '').strip()
         job_type = request.form.get('job_type', 'Full-time').strip()
         job_role = request.form.get('job_role', 'General').strip()
+        manager_id = request.form.get('hiring_manager_id', type=int)
+        hiring_manager = User.query.filter_by(
+            id=manager_id, role='hiring_manager', company_name=g.user.company_name, is_active=True
+        ).first() if manager_id else None
+        if manager_id and hiring_manager is None:
+            flash('Choose an active hiring manager in your organization.', 'warning')
+            return redirect(url_for('main.create_job'))
         if not _valid_job_posting(title, location, experience, description, salary, job_role):
             flash('Please provide a genuine job title, role, location, description, and valid salary.', 'danger')
             return redirect(url_for('main.create_job'))
@@ -1010,14 +1761,18 @@ def create_job():
             salary=salary,
             job_type=job_type or 'Full-time',
             job_role=job_role or 'General',
-            user_id=g.user.id
+            user_id=g.user.id,
+            hiring_manager_id=hiring_manager.id if hiring_manager else None,
         )
         db.session.add(new_job)
         db.session.commit()
         flash('Job created successfully!', 'success')
         return redirect(url_for('main.my_jobs'))
 
-    return render_template('create_job.html')
+    hiring_managers = User.query.filter_by(
+        role='hiring_manager', company_name=g.user.company_name, is_active=True
+    ).order_by(User.first_name.asc()).all()
+    return render_template('create_job.html', hiring_managers=hiring_managers)
 
 @main.route('/my_jobs')
 def my_jobs():
@@ -1029,11 +1784,8 @@ def my_jobs():
     return render_template('my_jobs.html', jobs=jobs)
 
 @main.route('/edit_job/<int:job_id>', methods=['GET', 'POST'])
+@role_required('recruiter')
 def edit_job(job_id):
-    if g.user is None:
-        flash('You need to sign in first.', 'danger')
-        return redirect(url_for('main.auth'))
-
     job = Job.query.get_or_404(job_id)
     if job.user_id != g.user.id:
         abort(403)
@@ -1045,17 +1797,28 @@ def edit_job(job_id):
         description = request.form.get('description', '').strip()
         salary = request.form.get('salary', '').strip()
         job_role = request.form.get('job_role', job.job_role or 'General').strip()
+        manager_id = request.form.get('hiring_manager_id', type=int)
+        hiring_manager = User.query.filter_by(
+            id=manager_id, role='hiring_manager', company_name=g.user.company_name, is_active=True
+        ).first() if manager_id else None
+        if manager_id and hiring_manager is None:
+            flash('Choose an active hiring manager in your organization.', 'warning')
+            return redirect(url_for('main.edit_job', job_id=job.id))
         if not _valid_job_posting(title, location, experience, description, salary, job_role):
             flash('Please provide a genuine job title, role, location, description, and valid salary.', 'danger')
             return redirect(url_for('main.edit_job', job_id=job.id))
         job.title, job.location, job.experience = title, location, experience
         job.description, job.salary, job.job_role = description, salary, job_role
         job.job_type = request.form.get('job_type', job.job_type or 'Full-time').strip() or 'Full-time'
+        job.hiring_manager_id = hiring_manager.id if hiring_manager else None
         db.session.commit()
         flash('Job updated successfully!', 'success')
         return redirect(url_for('main.my_jobs'))
 
-    return render_template('edit_job.html', job=job)
+    hiring_managers = User.query.filter_by(
+        role='hiring_manager', company_name=g.user.company_name, is_active=True
+    ).order_by(User.first_name.asc()).all()
+    return render_template('edit_job.html', job=job, hiring_managers=hiring_managers)
 
 @main.route('/delete_job/<int:job_id>', methods=['POST'])
 def delete_job(job_id):
@@ -1067,6 +1830,11 @@ def delete_job(job_id):
     if job.user_id != g.user.id:
         abort(403)
 
+    applications = Application.query.filter_by(job_id=job.id).all()
+    for application in applications:
+        Interview.query.filter_by(application_id=application.id).delete(synchronize_session=False)
+        db.session.delete(application)
+    InterviewQuestionSet.query.filter_by(job_id=job.id).delete(synchronize_session=False)
     db.session.delete(job)
     db.session.commit()
     flash('Job deleted successfully!', 'success')
@@ -1113,7 +1881,9 @@ def settings():
                 profile_photo = request.files['profile_photo']
                 if profile_photo and allowed_file(profile_photo.filename, {'jpg', 'jpeg', 'png'}):
                     photo_filename = secure_filename(profile_photo.filename)
-                    profile_photo.save(os.path.join(current_app.config['UPLOAD_FOLDER_PHOTOS'], photo_filename))
+                    photo_dir = os.path.join(current_app.static_folder, 'uploads', 'photos')
+                    os.makedirs(photo_dir, exist_ok=True)
+                    profile_photo.save(os.path.join(photo_dir, photo_filename))
                     user.profile_photo = photo_filename
 
             # Commit changes to the database
@@ -1133,7 +1903,9 @@ def settings():
                 cv_file = request.files['cv_file']
                 if cv_file and allowed_file(cv_file.filename, {'pdf'}):
                     cv_filename = secure_filename(cv_file.filename)
-                    cv_file.save(os.path.join(current_app.config['UPLOAD_FOLDER_CV'], cv_filename))
+                    cv_dir = current_app.config['UPLOAD_FOLDER_CV']
+                    os.makedirs(cv_dir, exist_ok=True)
+                    cv_file.save(os.path.join(cv_dir, cv_filename))
                     user.cv_file = cv_filename
 
             # Commit changes to the database
@@ -1390,15 +2162,22 @@ def reject_application(application_id):
     return redirect(url_for('main.view_candidates', job_id=job.id))
 
 @main.route('/dashboard')
+@role_required('recruiter')
 def dashboard():
-    if g.user is None:
-        flash('You need to sign in first.', 'danger')
-        return redirect(url_for('main.auth'))
-
     jobs = Job.query.filter_by(user_id=g.user.id).all()
     return render_template('dashboard.html', jobs=jobs)
 
+@main.route('/hiring-manager/dashboard')
+@role_required('hiring_manager')
+def hiring_manager_dashboard():
+    jobs = Job.query.filter_by(hiring_manager_id=g.user.id).order_by(Job.title.asc()).all()
+    interviews = (Interview.query.join(Application).join(Job)
+                  .filter(Job.hiring_manager_id == g.user.id, Interview.question_set_id.isnot(None))
+                  .order_by(Interview.scheduled_at.desc()).all())
+    return render_template('hiring_manager_dashboard.html', jobs=jobs, interviews=interviews)
+
 @main.route('/recruiter/interviews')
+@main.route('/recruiter/ai-screening')
 @role_required('recruiter')
 def recruiter_interviews():
     return recruiter_interview_schedule()
@@ -1414,10 +2193,191 @@ def recruiter_interview_question_sets():
 @main.route('/recruiter/interviews/results')
 @role_required('recruiter')
 def recruiter_interview_results():
-    interviews = (Interview.query.join(Application).join(Job)
-                  .filter(Job.user_id == g.user.id, Interview.status == 'Completed')
+    query = (Interview.query.join(Application).join(Job)
+                  .filter(Job.user_id == g.user.id, Interview.status == 'Completed',
+                          Interview.question_set_id.isnot(None), Interview.interview_type == 'AI Interview'))
+    search = request.args.get('search', '').strip()
+    job_id = request.args.get('job_id', type=int)
+    if job_id:
+        query = query.filter(Job.id == job_id)
+    if search:
+        term = f'%{search}%'
+        query = query.join(User, Application.user_id == User.id).filter(
+            db.or_(User.first_name.ilike(term), User.last_name.ilike(term), Job.title.ilike(term))
+        )
+    interviews = (query
                   .order_by(Interview.completed_at.desc(), Interview.updated_at.desc()).all())
-    return render_template('recruiter_interview_results.html', interviews=interviews)
+    jobs = Job.query.filter_by(user_id=g.user.id).order_by(Job.title.asc()).all()
+    reports = {}
+    for interview in interviews:
+        try:
+            reports[interview.id] = json.loads(interview.evaluation_report or '{}')
+        except (TypeError, ValueError):
+            reports[interview.id] = {}
+    return render_template('recruiter_interview_results.html', interviews=interviews, jobs=jobs, search=search, selected_job=job_id, reports=reports)
+
+
+@main.route('/recruiter/interviews/compare', methods=['POST'])
+@role_required('recruiter')
+def compare_interview_results():
+    interview_ids = {
+        int(value) for value in request.form.getlist('interview_ids') if value.isdigit()
+    }
+    if not 2 <= len(interview_ids) <= 10:
+        flash('Select between 2 and 10 completed interviews to compare.', 'warning')
+        return redirect(url_for('main.recruiter_interview_results'))
+    interviews = (Interview.query.join(Application).join(Job)
+                  .filter(Job.user_id == g.user.id, Interview.id.in_(interview_ids),
+                          Interview.status == 'Completed', Interview.question_set_id.isnot(None),
+                          Interview.interview_type == 'AI Interview')
+                  .order_by(Interview.overall_score.desc()).all())
+    if len(interviews) != len(interview_ids):
+        abort(403)
+    reports = {}
+    for interview in interviews:
+        try:
+            reports[interview.id] = json.loads(interview.evaluation_report or '{}')
+        except (TypeError, ValueError):
+            reports[interview.id] = {}
+    return render_template('recruiter_interview_compare.html', interviews=interviews, reports=reports)
+
+
+@main.route('/recruiter/interviews/<int:interview_id>/report')
+@role_required('recruiter', 'hiring_manager', 'admin')
+def recruiter_interview_report(interview_id):
+    interview = Interview.query.get_or_404(interview_id)
+    if not _interview_visible_to_user(interview):
+        abort(403)
+    if interview.status != 'Completed':
+        abort(404)
+    if interview.question_set_id is None or interview.interview_type not in {'AI Interview', 'AI'}:
+        abort(404)
+    try:
+        report = json.loads(interview.evaluation_report or '{}')
+        responses = json.loads(interview.responses or '{}')
+    except (TypeError, ValueError):
+        report, responses = {}, {}
+    questions = _interview_questions(interview)
+    config = {}
+    try:
+        config = json.loads(interview.config or '{}')
+    except (TypeError, ValueError):
+        logging.warning('Interview %s has invalid stored configuration.', interview.id)
+    return render_template(
+        'recruiter_interview_report.html', interview=interview, report=report,
+        responses=responses, questions=questions, config=config,
+        actual_duration_minutes=_interview_actual_duration(interview),
+        can_manage=g.user.role == 'recruiter',
+    )
+
+
+@main.route('/recruiter/interviews/<int:interview_id>/decision', methods=['POST'])
+@role_required('recruiter')
+def update_interview_recommendation(interview_id):
+    interview = Interview.query.get_or_404(interview_id)
+    if not _interview_owner(interview):
+        abort(403)
+    if interview.status != 'Completed' or interview.question_set_id is None:
+        abort(400, description='Only completed AI interview reports can be reviewed.')
+    recommendation = request.form.get('recommendation', '').strip()
+    allowed_recommendations = {'Strongly Recommended', 'Recommended', 'Not Recommended'}
+    if recommendation and recommendation not in allowed_recommendations:
+        abort(400, description='Choose a valid recommendation override.')
+    action = request.form.get('action', '').strip()
+    action_status = {
+        'shortlist': ('Shortlisted', 'Selected'),
+        'next_round': ('Next Round', 'Next Round'),
+        'reject': ('Rejected', 'Rejected'),
+    }
+    if action and action not in action_status:
+        abort(400, description='Choose a valid candidate action.')
+    if 'recommendation' in request.form:
+        interview.recruiter_recommendation = recommendation or None
+    interview.recruiter_feedback = request.form.get('recruiter_feedback', '').strip()[:4000] or None
+    if action:
+        status, decision = action_status[action]
+        _set_application_status(interview.application, status)
+        interview.decision = decision
+    db.session.commit()
+    flash('Interview review saved.', 'success')
+    return redirect(url_for('main.recruiter_interview_report', interview_id=interview.id))
+
+
+@main.route('/recruiter/interviews/<int:interview_id>/report.pdf')
+@role_required('recruiter', 'hiring_manager', 'admin')
+def download_interview_report(interview_id):
+    interview = Interview.query.get_or_404(interview_id)
+    if not _interview_visible_to_user(interview):
+        abort(403)
+    if interview.status != 'Completed':
+        abort(404)
+    if interview.question_set_id is None or interview.interview_type not in {'AI Interview', 'AI'}:
+        abort(404)
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import letter
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.lib.units import inch
+        from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+        from xml.sax.saxutils import escape
+    except ImportError:
+        current_app.logger.exception('PDF report dependency is unavailable.')
+        abort(503, description='PDF report generation is unavailable. Install the project requirements.')
+    try:
+        report = json.loads(interview.evaluation_report or '{}')
+        responses = json.loads(interview.responses or '{}')
+    except (TypeError, ValueError):
+        report, responses = {}, {}
+    styles = getSampleStyleSheet()
+    output = BytesIO()
+    doc = SimpleDocTemplate(output, pagesize=letter, rightMargin=0.65 * inch, leftMargin=0.65 * inch)
+    story = [
+        Paragraph('AI Interview Evaluation Report', styles['Title']),
+        Spacer(1, 10),
+        Paragraph(
+            escape(f"{interview.application.user.first_name} {interview.application.user.last_name} · {interview.application.job.title}"),
+            styles['Heading2'],
+        ),
+        Paragraph(
+            escape(f"Interview date: {interview.scheduled_at:%Y-%m-%d %H:%M UTC} · Completed: {(interview.completed_at or interview.updated_at).strftime('%Y-%m-%d %H:%M UTC')} · Duration: {_interview_actual_duration(interview)} minutes"),
+            styles['BodyText'],
+        ),
+        Spacer(1, 12),
+    ]
+    score_rows = [['Evaluation dimension', 'Score']]
+    for label, key in (
+        ('Overall', 'overall_score'), ('Technical knowledge', 'technical_knowledge'),
+        ('Communication', 'communication'), ('Problem solving', 'problem_solving'),
+        ('Confidence evidence', 'confidence'), ('Job compatibility', 'job_compatibility'),
+    ):
+        score_rows.append([label, f"{report.get(key, 'N/A')}/100" if report.get(key) is not None else 'N/A'])
+    score_table = Table(score_rows, colWidths=[4.3 * inch, 1.5 * inch])
+    score_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#5746a8')),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+        ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#dce0e8')),
+        ('PADDING', (0, 0), (-1, -1), 7),
+    ]))
+    story.extend([score_table, Spacer(1, 12), Paragraph('AI Summary', styles['Heading2']),
+                  Paragraph(escape(str(report.get('summary', 'No summary available.')), {'\n': '<br/>'}), styles['BodyText']),
+                  Spacer(1, 9)])
+    for label, key in (('Strengths', 'strengths'), ('Areas to improve', 'weaknesses')):
+        story.append(Paragraph(label, styles['Heading3']))
+        items = report.get(key, [])
+        story.append(Paragraph('<br/>'.join('• ' + escape(str(item)) for item in items) or 'Not provided', styles['BodyText']))
+    story.extend([Spacer(1, 10), Paragraph('Interview Transcript', styles['Heading2'])])
+    for index, question in enumerate(_interview_questions(interview)):
+        answer = responses.get(str(index), '')
+        if answer:
+            story.extend([
+                Paragraph(escape(f'Q{index + 1}: {question}'), styles['Heading4']),
+                Paragraph(escape(str(answer), {'\n': '<br/>'}), styles['BodyText']),
+                Spacer(1, 7),
+            ])
+    doc.build(story)
+    output.seek(0)
+    filename = f"interview-report-{interview.id}.pdf"
+    return send_file(output, mimetype='application/pdf', as_attachment=True, download_name=filename)
 
 
 @main.route('/recruiter/interviews/schedule')
@@ -1449,17 +2409,48 @@ def recruiter_interview_schedule():
     except ValueError:
         flash('Use valid schedule dates.', 'warning')
     interviews = query.order_by(Interview.scheduled_at.asc()).all()
+    all_interviews = (Interview.query.join(Application).join(Job)
+                      .filter(Job.user_id == g.user.id, Interview.question_set_id.isnot(None)).all())
     now = datetime.utcnow()
     week_start = now - timedelta(days=now.weekday())
     week_end = week_start + timedelta(days=7)
     week_items = [item for item in interviews if week_start <= item.scheduled_at < week_end]
     stats = {
         'week': sum(item.status in {'Scheduled', 'Rescheduled'} for item in week_items),
-        'month_completed': sum(item.status == 'Completed' and item.scheduled_at.year == now.year and item.scheduled_at.month == now.month for item in interviews),
+        'month_completed': sum(
+            item.status == 'Completed' and item.scheduled_at.year == now.year
+            and item.scheduled_at.month == now.month for item in interviews
+        ),
         'today': 0,
         'completed': sum(item.status == 'Completed' for item in interviews),
         'cancelled': sum(item.status in {'Cancelled', 'No Show'} for item in interviews),
         'total': len(interviews),
+        'ai_total': len(all_interviews),
+        'ai_pending': sum(item.status in {'Invited', 'Scheduled', 'Rescheduled'} for item in all_interviews),
+        'ai_ongoing': sum(item.status == 'In Progress' for item in all_interviews),
+        'ai_completed': sum(item.status == 'Completed' for item in all_interviews),
+        'shortlisted': sum(item.application.status == 'Shortlisted' for item in all_interviews),
+        'rejected': sum(item.application.status == 'Rejected' for item in all_interviews),
+    }
+    stats['completion_rate'] = round((stats['ai_completed'] / stats['ai_total']) * 100, 1) if stats['ai_total'] else 0
+    stats['pass_rate'] = round((stats['shortlisted'] / stats['ai_completed']) * 100, 1) if stats['ai_completed'] else 0
+    stats['fail_rate'] = round((stats['rejected'] / stats['ai_completed']) * 100, 1) if stats['ai_completed'] else 0
+    score_distribution = {'Strong (80-100)': 0, 'Good (60-79)': 0, 'Needs review (0-59)': 0}
+    job_stats = {}
+    for item in all_interviews:
+        if item.status == 'Completed':
+            score = item.overall_score or 0
+            bucket = 'Strong (80-100)' if score >= 8 else 'Good (60-79)' if score >= 6 else 'Needs review (0-59)'
+            score_distribution[bucket] += 1
+            current = job_stats.setdefault(item.application.job.title, {'completed': 0, 'total': 0, 'score_sum': 0})
+            current['completed'] += 1
+            current['score_sum'] += score
+        job_stats.setdefault(item.application.job.title, {'completed': 0, 'total': 0, 'score_sum': 0})['total'] += 1
+    stats['score_distribution'] = score_distribution
+    stats['job_stats'] = {
+        title: {'completed': values['completed'], 'total': values['total'],
+                'average': round(values['score_sum'] / values['completed'], 1) if values['completed'] else 0}
+        for title, values in job_stats.items()
     }
     today_items = [item for item in interviews if item.scheduled_at.date() == now.date()]
     stats['today'] = len(today_items)
@@ -1479,7 +2470,8 @@ def _create_scheduled_interview(application, job, payload, question_set=None):
         raise ValueError('An interviewer is required for live interviews.')
     try:
         scheduled_at = _scheduled_utc(payload.get('date', ''), payload.get('time', ''), payload.get('timezone_offset', '0'))
-        duration = int(payload.get('duration_minutes', '30'))
+        question_config = json.loads(question_set.config or '{}') if question_set else {}
+        duration = int(payload.get('duration_minutes', question_config.get('duration_minutes', 30)))
     except (TypeError, ValueError):
         raise ValueError('Choose a valid future date, time, and duration.')
     if scheduled_at <= datetime.utcnow():
@@ -1491,11 +2483,11 @@ def _create_scheduled_interview(application, job, payload, question_set=None):
         raise ValueError('This candidate already has an active interview for this job.')
     if interview_type == 'AI Interview' and question_set is None:
         raise ValueError('Save a finalized question set for this job first.')
-    interview = Interview(application_id=application.id, interviewer_id=g.user.id, scheduled_at=scheduled_at, duration_minutes=duration, interview_type=interview_type, interview_round='Technical', question_set_id=question_set.id if question_set else None, meeting_link=payload.get('meeting_link', '').strip() or None, interviewer_names=payload.get('interviewer_names', '').strip() or None, notes=payload.get('notes', '').strip() or None, notes_visible=payload.get('notes_visible') == 'on', scheduled_timezone=payload.get('timezone_name', 'UTC'), status='Scheduled', access_granted_at=datetime.utcnow())
+    interview = Interview(application_id=application.id, interviewer_id=g.user.id, scheduled_at=scheduled_at, duration_minutes=duration, interview_type=interview_type, interview_round=question_config.get('interview_type', 'Technical') if interview_type == 'AI Interview' else 'Screening', question_set_id=question_set.id if question_set else None, questions=question_set.questions if question_set and interview_type == 'AI Interview' else None, config=question_set.config if question_set and interview_type == 'AI Interview' else None, meeting_link=payload.get('meeting_link', '').strip() or None, interviewer_names=payload.get('interviewer_names', '').strip() or None, notes=payload.get('notes', '').strip() or None, notes_visible=payload.get('notes_visible') == 'on', scheduled_timezone=payload.get('timezone_name', 'UTC'), status='Scheduled', access_granted_at=datetime.utcnow())
     db.session.add(interview)
     _set_application_status(application, 'Interview')
+    application.interview_access = 'granted' if interview_type == 'AI Interview' else application.interview_access
     db.session.commit()
-    _notify_interview(interview, f'Interview scheduled: {job.title}', f'Your {interview_type} for {job.title} is scheduled for {scheduled_at:%B %d, %Y at %H:%M} UTC for {duration} minutes.' + (f' Meeting link: {interview.meeting_link}' if interview.meeting_link else ''))
     return interview
 
 
@@ -1505,13 +2497,24 @@ def create_scheduled_interview():
     application = Application.query.get_or_404(request.form.get('application_id', type=int))
     if application.job.user_id != g.user.id:
         abort(403)
-    question_set = InterviewQuestionSet.query.filter_by(job_id=application.job_id, is_active=True).order_by(InterviewQuestionSet.created_at.desc()).first()
+    question_set = None
+    if request.form.get('interview_type', 'AI Interview') == 'AI Interview':
+        question_set = InterviewQuestionSet.query.filter_by(job_id=application.job_id, is_active=True).order_by(InterviewQuestionSet.created_at.desc()).first()
     try:
-        _create_scheduled_interview(application, application.job, request.form, question_set)
+        interview = _create_scheduled_interview(application, application.job, request.form, question_set)
     except ValueError as error:
         flash(str(error), 'warning')
     else:
-        flash('Interview scheduled and candidate notified.', 'success')
+        email_sent = _notify_interview(
+            interview, f'Interview scheduled: {application.job.title}',
+            f'Your {interview.interview_type} for {application.job.title} is scheduled for '
+            f'{interview.scheduled_at:%B %d, %Y at %H:%M} UTC for {interview.duration_minutes} minutes.'
+            + (f' Meeting link: {interview.meeting_link}' if interview.meeting_link else '')
+        )
+        if email_sent:
+            flash('Interview scheduled and candidate notified by email.', 'success')
+        else:
+            flash('Interview scheduled, but email was not sent. Configure SMTP to notify candidates.', 'warning')
     return redirect(url_for('main.recruiter_interview_schedule'))
 
 
@@ -1528,7 +2531,11 @@ def recruiter_interviews_job(job_id):
     applications = Application.query.filter_by(job_id=job.id).order_by(Application.timestamp.desc()).all()
     interviews = {item.application_id: item for item in Interview.query.filter(Interview.application_id.in_([item.id for item in applications]), Interview.question_set_id.isnot(None)).all()} if applications else {}
     question_set_questions = _question_list(json.loads(question_set.questions)) if question_set else []
-    return render_template('recruiter_ai_interviews.html', jobs=[item for item in Job.query.filter_by(user_id=g.user.id).order_by(Job.title.asc()).all() if _is_tech_job(item)], selected_job=job, question_set=question_set, question_set_questions=question_set_questions, applications=applications, interviews=interviews)
+    try:
+        question_config = json.loads(question_set.config or '{}') if question_set else {}
+    except (TypeError, ValueError):
+        question_config = {}
+    return render_template('recruiter_ai_interviews.html', jobs=[item for item in Job.query.filter_by(user_id=g.user.id).order_by(Job.title.asc()).all() if _is_tech_job(item)], selected_job=job, question_set=question_set, question_set_questions=question_set_questions, question_config=question_config, applications=applications, interviews=interviews)
 
 
 @main.route('/recruiter/interviews/<int:job_id>/schedule/<int:application_id>', methods=['POST'])
@@ -1547,7 +2554,8 @@ def schedule_ai_interview(job_id, application_id):
         abort(400)
     try:
         scheduled_at = _scheduled_utc(request.form.get('date', ''), request.form.get('time', ''), request.form.get('timezone_offset', '0'))
-        duration = int(request.form.get('duration_minutes', '30'))
+        config = json.loads(question_set.config or '{}')
+        duration = int(request.form.get('duration_minutes', config.get('duration_minutes', 30)))
     except (TypeError, ValueError):
         flash('Choose a valid date, time, and duration.', 'warning')
         return redirect(url_for('main.recruiter_interviews_job', job_id=job_id))
@@ -1555,11 +2563,14 @@ def schedule_ai_interview(job_id, application_id):
         abort(400)
     interview = (Interview.query.filter_by(application_id=application.id)
                  .filter(Interview.question_set_id.isnot(None))
+                 .filter(Interview.status.in_({'Invited', 'Scheduled', 'Rescheduled', 'Cancelled', 'Revoked'}))
                  .order_by(Interview.created_at.desc()).first())
     previous_status = interview.status if interview else None
     if interview is None:
         interview = Interview(application_id=application.id, interviewer_id=g.user.id, scheduled_at=scheduled_at, interview_round='Technical')
     interview.question_set_id = question_set.id
+    interview.questions = json.dumps(_question_list(json.loads(question_set.questions)))
+    interview.config = json.dumps(config)
     interview.interview_type = interview_type
     interview.scheduled_at = scheduled_at
     interview.duration_minutes = duration
@@ -1570,10 +2581,14 @@ def schedule_ai_interview(job_id, application_id):
     interview.scheduled_timezone = request.form.get('timezone_name', 'UTC')
     interview.status = 'Rescheduled' if previous_status in {'Scheduled', 'Rescheduled'} else 'Scheduled'
     interview.access_granted_at = interview.access_granted_at or datetime.utcnow()
+    application.interview_access = 'granted'
     db.session.add(interview)
     _set_application_status(application, 'Interview')
     db.session.commit()
-    _notify_interview(interview, f'Interview scheduled: {job.title}', f'Your {interview_type} for {job.title} is scheduled for {scheduled_at:%B %d, %Y at %H:%M} UTC for {duration} minutes.' + (f' Meeting link: {interview.meeting_link}' if interview.meeting_link else ''))
+    email_sent = _notify_interview(interview, f'Interview scheduled: {job.title}', f'Your {interview_type} for {job.title} is scheduled for {scheduled_at:%B %d, %Y at %H:%M} UTC for {duration} minutes.' + (f' Meeting link: {interview.meeting_link}' if interview.meeting_link else ''))
+    if not email_sent:
+        flash('Interview scheduled, but email was not sent. Configure SMTP to notify candidates.', 'warning')
+        return redirect(url_for('main.recruiter_interviews_job', job_id=job_id))
     flash('Interview scheduled and candidate notified.', 'success')
     return redirect(url_for('main.recruiter_interviews_job', job_id=job_id))
 
@@ -1619,11 +2634,19 @@ def generate_ai_interview_questions(job_id):
         abort(403)
     if not _is_tech_job(job):
         abort(400, description='AI Interviews are available for technology roles only.')
-    questions = _ai_interview_question_set(job)
-    question_set = InterviewQuestionSet(job_id=job.id, questions=json.dumps(questions), is_active=True)
+    try:
+        config = _ai_interview_config(request.form)
+    except ValueError as error:
+        flash(str(error), 'warning')
+        return redirect(url_for('main.recruiter_interviews_job', job_id=job.id))
+    questions, ai_generated = _ai_interview_question_set(job, config)
+    question_set = InterviewQuestionSet(job_id=job.id, questions=json.dumps(questions), config=json.dumps(config), is_active=True)
     db.session.add(question_set)
     db.session.commit()
-    flash('Questions generated. Review and save this set before inviting candidates.', 'success')
+    if ai_generated:
+        flash('AI questions generated. Review and save this set before inviting candidates.', 'success')
+    else:
+        flash('AI question generation was unavailable. A starter set was created for you to review; configure API_TOKEN to generate role-specific questions.', 'warning')
     return redirect(url_for('main.recruiter_interviews_job', job_id=job.id))
 
 
@@ -1639,8 +2662,16 @@ def save_ai_interview_questions(job_id):
     if not 5 <= len(questions) <= 10:
         flash('Finalize between 5 and 10 questions.', 'warning')
         return redirect(url_for('main.recruiter_interviews_job', job_id=job.id))
+    try:
+        config = _ai_interview_config(request.form)
+    except ValueError as error:
+        flash(str(error), 'warning')
+        return redirect(url_for('main.recruiter_interviews_job', job_id=job.id))
+    if len(questions) != config['question_count']:
+        flash('The number of saved questions must match the configured question count.', 'warning')
+        return redirect(url_for('main.recruiter_interviews_job', job_id=job.id))
     InterviewQuestionSet.query.filter_by(job_id=job.id, is_active=True).update({'is_active': False})
-    question_set = InterviewQuestionSet(job_id=job.id, questions=json.dumps(questions), is_active=True)
+    question_set = InterviewQuestionSet(job_id=job.id, questions=json.dumps(questions), config=json.dumps(config), is_active=True)
     db.session.add(question_set)
     db.session.commit()
     flash('Question set saved.', 'success')
@@ -1658,19 +2689,42 @@ def invite_ai_interviews(job_id):
         flash('Save a finalized question set before inviting candidates.', 'warning')
         return redirect(url_for('main.recruiter_interviews_job', job_id=job.id))
     application_ids = {int(value) for value in request.form.getlist('application_ids') if value.isdigit()}
+    invited_count = 0
+    email_count = 0
     for application in Application.query.filter(Application.job_id == job.id, Application.id.in_(application_ids)).all():
-        existing = Interview.query.filter_by(application_id=application.id, question_set_id=question_set.id).first()
-        if existing and existing.status != 'Revoked':
+        existing = (Interview.query.filter_by(application_id=application.id, question_set_id=question_set.id)
+                    .filter(Interview.status.in_({'Invited', 'Scheduled', 'Rescheduled', 'In Progress'}))
+                    .first())
+        if existing:
             continue
-        interview = existing or Interview(application_id=application.id, interviewer_id=g.user.id, scheduled_at=datetime.utcnow(), interview_type='AI', interview_round='Technical')
+        try:
+            config = json.loads(question_set.config or '{}')
+        except (TypeError, ValueError):
+            config = {}
+        interview = Interview(application_id=application.id, interviewer_id=g.user.id, scheduled_at=datetime.utcnow(), interview_type='AI Interview', interview_round=config.get('interview_type', 'Technical'), duration_minutes=config.get('duration_minutes', 30))
         interview.question_set_id = question_set.id
+        interview.questions = question_set.questions
+        interview.config = json.dumps(config)
         interview.status = 'Invited'
         interview.access_granted_at = datetime.utcnow()
         interview.responses = None
+        interview.follow_up_count = 0
         db.session.add(interview)
+        application.interview_access = 'granted'
         _set_application_status(application, 'Interview')
+        email_count += int(_notify_interview(
+            interview, f'AI interview invitation: {job.title}',
+            f'You are invited to complete an AI interview for {job.title}. Start here: '
+            f"{url_for('main.student_interview', application_id=application.id, _external=True)}"
+        ))
+        invited_count += 1
     db.session.commit()
-    flash('AI interview access granted to selected candidates.', 'success')
+    if not invited_count:
+        flash('Select at least one candidate who does not already have an active invitation.', 'warning')
+    elif email_count < invited_count:
+        flash(f'AI interview access granted to {invited_count} candidate(s). {email_count} email(s) sent; configure SMTP to deliver the rest.', 'warning')
+    else:
+        flash(f'AI interview invitations sent to {invited_count} candidate(s).', 'success')
     return redirect(url_for('main.recruiter_interviews_job', job_id=job.id))
 
 

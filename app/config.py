@@ -25,6 +25,8 @@ class Config:
     SESSION_REDIS = redis.from_url(os.environ['REDIS_URL']) if redis and os.environ.get('REDIS_URL') else None
     UPLOAD_FOLDER_CV = os.path.join('app', 'static', 'uploads', 'cv')
     UPLOAD_FOLDER_PHOTOS = os.path.join('app', 'static', 'uploads', 'photos')
+    FEEDBACK_UPLOAD_FOLDER = os.environ.get('FEEDBACK_UPLOAD_FOLDER', 'feedback_uploads')
+    FEEDBACK_MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
     API_TOKEN = os.environ.get('API_TOKEN', '')
     API_URL = os.environ.get(
         'API_URL',
@@ -32,5 +34,12 @@ class Config:
     )
     MONGO_URI = os.environ.get('MONGO_URI', '')
     MONGO_DB_NAME = os.environ.get('MONGO_DB_NAME', 'applications')
+    MAIL_SERVER = os.environ.get('MAIL_SERVER', '')
+    MAIL_PORT = int(os.environ.get('MAIL_PORT', 587))
+    MAIL_USE_TLS = os.environ.get('MAIL_USE_TLS', 'true').lower() == 'true'
+    MAIL_USERNAME = os.environ.get('MAIL_USERNAME', '')
+    MAIL_PASSWORD = os.environ.get('MAIL_PASSWORD', '')
+    MAIL_FROM = os.environ.get('MAIL_FROM', 'no-reply@example.com')
+    ENABLE_INTERVIEW_REMINDERS = os.environ.get('ENABLE_INTERVIEW_REMINDERS', 'true').lower() == 'true'
     CORS_ORIGINS = [origin.strip() for origin in os.environ.get('CORS_ORIGINS', '').split(',') if origin.strip()]
     MAX_CONTENT_LENGTH = int(os.environ.get('MAX_CONTENT_LENGTH', 16 * 1024 * 1024))

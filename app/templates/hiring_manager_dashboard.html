@@ -1,0 +1,20 @@
+{% extends 'base.html' %}
+{% block title %}Hiring Manager Dashboard{% endblock %}
+{% block content %}
+<style>
+  .hm-page{max-width:1280px;margin:auto;color:#17233d}.hm-hero,.hm-panel,.hm-metric{background:var(--panel-color);border:1px solid #e6eaf2;border-radius:14px;padding:20px;margin-bottom:16px}.hm-hero{background:linear-gradient(120deg,#17233d,#5746a8);color:#fff}.hm-hero h1{margin:0 0 6px}.hm-hero p{margin:0;color:#e0e5f6}.hm-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}.hm-metric strong{display:block;font-size:26px;color:#5746a8}.hm-metric span,.muted{color:#748096;font-size:12px}.hm-table{width:100%;border-collapse:collapse;min-width:800px}.hm-table th,.hm-table td{padding:12px 9px;border-bottom:1px solid #edf0f5;text-align:left;font-size:12px}.hm-table th{color:#748096;text-transform:uppercase;font-size:10px}.hm-table-wrap{overflow:auto}.badge{display:inline-block;border-radius:20px;background:#ece9fb;color:#51419b;padding:5px 9px;font-size:10px;font-weight:700}.empty{text-align:center;padding:24px;color:#748096}@media(max-width:600px){.hm-hero,.hm-panel{padding:15px}}
+</style>
+<main class="hm-page">
+  <header class="hm-hero"><h1>Hiring Manager Dashboard</h1><p>Interview progress and candidate reports for jobs assigned to you.</p></header>
+  <section class="hm-grid" aria-label="Interview summary">
+    <article class="hm-metric"><strong>{{ interviews|length }}</strong><span>AI interview sessions</span></article>
+    <article class="hm-metric"><strong>{{ interviews|selectattr('status','equalto','Invited')|list|length }}</strong><span>Pending invitations</span></article>
+    <article class="hm-metric"><strong>{{ interviews|selectattr('status','equalto','Completed')|list|length }}</strong><span>Completed</span></article>
+    <article class="hm-metric"><strong>{{ jobs|length }}</strong><span>Assigned jobs</span></article>
+  </section>
+  <section class="hm-panel"><h2>Assigned jobs</h2>{% if jobs %}<ul>{% for job in jobs %}<li><strong>{{ job.title }}</strong> · {{ job.applications|length }} candidates</li>{% endfor %}</ul>{% else %}<p class="empty">No jobs have been assigned yet. Ask a recruiter to assign a job to your account.</p>{% endif %}</section>
+  <section class="hm-panel"><h2>Candidate interviews</h2><div class="hm-table-wrap"><table class="hm-table"><thead><tr><th>Candidate</th><th>Job</th><th>Status</th><th>Completed</th><th>Score</th><th>Report</th></tr></thead><tbody>
+  {% for interview in interviews %}<tr><td>{{ interview.application.user.first_name }} {{ interview.application.user.last_name }}</td><td>{{ interview.application.job.title }}</td><td><span class="badge">{{ interview.status }}</span></td><td>{{ interview.completed_at.strftime('%b %d, %Y') if interview.completed_at else '—' }}</td><td>{{ '%.0f'|format((interview.overall_score or 0) * 10) if interview.status == 'Completed' else '—' }}{% if interview.status == 'Completed' %}/100{% endif %}</td><td>{% if interview.status == 'Completed' %}<a href="{{ url_for('main.recruiter_interview_report', interview_id=interview.id) }}">View report</a>{% else %}<span class="muted">Not ready</span>{% endif %}</td></tr>{% else %}<tr><td class="empty" colspan="6">There are no interview sessions for your assigned jobs yet.</td></tr>{% endfor %}
+  </tbody></table></div></section>
+</main>
+{% endblock %}

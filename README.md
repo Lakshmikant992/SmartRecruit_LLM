@@ -14,6 +14,8 @@ This system is built using **Flask**, **SQLAlchemy**, **MongoDB**, and **Hugging
 - **Job Posting Creation**: Create and modify job postings with detailed specifications.
 - **AI-Generated Interview Questions**: Automatically generate interview questions based on candidate CV and job description.
 - **Automatic Feedback and Scoring**: Receive AI-driven feedback and score candidates based on their interview responses.
+- **AI Interview Screening**: Create role-specific interview question sets, invite candidates in bulk, schedule sessions, and review transcripts, six-dimension evaluations, and recruiter overrides.
+- **Hiring Manager Workspace**: Assign jobs to hiring managers, who can review interviews and candidate reports only for jobs assigned to their account.
 - **Analytics and Reports**: View candidate performance metrics through various graphs, such as age distribution, score comparisons, and top performers.
 
 ### **For Candidates**
@@ -62,6 +64,48 @@ To set up the RucRut application locally, follow these steps:
 
 6. **Access MongoDB**:
    - Ensure MongoDB is running, and it's properly configured in the `.env` file.
+
+### AI interview screening configuration
+
+The recruiter screening workspace uses the existing Hugging Face `API_URL` and
+`API_TOKEN` settings to generate questions, adaptive follow-ups, and structured
+evaluations. If the AI evaluation endpoint is unavailable, the report marks its
+score as provisional so recruiters know to review the transcript before deciding.
+Candidates can type answers or use browser speech-to-text and speech playback where
+supported; this feature does not record or retain audio.
+
+Configure `MAIL_SERVER`, `MAIL_PORT`, `MAIL_USE_TLS`, `MAIL_USERNAME`,
+`MAIL_PASSWORD`, and `MAIL_FROM` to deliver interview invitations and schedule
+changes. With SMTP configured and `ENABLE_INTERVIEW_REMINDERS=true`, the single
+web worker checks every 15 minutes for scheduled interviews beginning within 24
+hours and sends one reminder. The included Render command runs one worker; keep it
+at one worker while using the in-process reminder service. Without SMTP, interview
+access still works in-app and the recruiter receives a notice that email delivery
+is unavailable.
+
+Hiring Manager accounts can be created from sign-up or by an administrator. A
+recruiter assigns a manager to a job from its create/edit form; that manager then
+sees only the assigned job's interview list and reports.
+
+### Student feedback and support
+
+Students can submit and track feedback from **Feedback & Support**. Tickets,
+responses, resolution dates, and optional attachments are stored in the application
+database. Attachments are kept outside the public static directory and can only be
+downloaded by the ticket owner or staff authorized for that ticket. Supported
+attachments are PDF, PNG, JPG, WEBP, and TXT files up to 5 MB.
+
+Administrators and recruiters can open **Student Feedback** from their sidebar.
+Administrators can review all tickets, assign staff, manage ticket status, add
+public replies or staff-only notes, and export filtered results to CSV. Recruiters
+can review tickets related to their own jobs or tickets assigned to them. Configure
+the existing `MAIL_SERVER`, `MAIL_PORT`, `MAIL_USE_TLS`, `MAIL_USERNAME`,
+`MAIL_PASSWORD`, and `MAIL_FROM` settings to deliver submission, response,
+resolution, and staff notifications by email; tickets remain available in-app if
+SMTP is not configured. Administrators control whether new student submissions
+may be anonymous from the feedback management page; anonymous tickets remain
+associated with the student's account for private ticket tracking, while the
+student's name and email are hidden from staff views and exports.
 
 ---
 

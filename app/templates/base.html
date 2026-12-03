@@ -36,6 +36,14 @@
                     <i class="uil uil-user"></i>
                     <span class="link-name">My Profile</span>
                 </a></li>
+                <li><a href="{{ url_for('main.student_interviews') }}">
+                    <i class="uil uil-comment-alt-lines"></i>
+                    <span class="link-name">My AI Interviews</span>
+                </a></li>
+                <li><a href="{{ url_for('main.student_feedback') }}">
+                    <i class="uil uil-comment-question"></i>
+                    <span class="link-name">Feedback &amp; Support</span>
+                </a></li>
                 {% elif user and user.role == 'admin' %}
                 <li><a href="{{ url_for('main.admin_dashboard') }}">
                     <i class="uil uil-dashboard"></i>
@@ -53,6 +61,15 @@
                     <i class="uil uil-calendar-alt"></i>
                     <span class="link-name">Interviews</span>
                 </a></li>
+                <li><a href="{{ url_for('main.staff_feedback') }}">
+                    <i class="uil uil-comment-question"></i>
+                    <span class="link-name">Student Feedback</span>
+                </a></li>
+                {% elif user and user.role == 'hiring_manager' %}
+                <li><a href="{{ url_for('main.hiring_manager_dashboard') }}">
+                    <i class="uil uil-dashboard"></i>
+                    <span class="link-name">Hiring Manager Dashboard</span>
+                </a></li>
                 {% else %}
                 <li><a href="{{ url_for('main.recruiter_applications') }}">
                     <i class="uil uil-list-ul"></i>
@@ -67,8 +84,12 @@
                     <span class="link-name">AI Screening</span>
                 </a></li>
                 <li><a href="{{ url_for('main.recruiter_interviews') }}">
-                    <i class="uil uil-calendar-alt"></i>
-                    <span class="link-name">Interviews</span>
+                    <i class="uil uil-robot"></i>
+                    <span class="link-name">AI Interview Screening</span>
+                </a></li>
+                <li><a href="{{ url_for('main.staff_feedback') }}">
+                    <i class="uil uil-comment-question"></i>
+                    <span class="link-name">Student Feedback</span>
                 </a></li>
                 <li><a href="{{ url_for('main.recruiter_interview_schedule') }}">
                     <i class="uil uil-schedule"></i>

@@ -1,0 +1,62 @@
+{% extends 'base.html' %}
+{% block title %}Feedback & Support{% endblock %}
+{% block topbar_title %}Feedback & Support{% endblock %}
+{% block content %}
+<style>
+.feedback-page{max-width:1180px;margin:18px auto 36px;color:#17233d}.feedback-hero{padding:25px 28px;border-radius:16px;background:linear-gradient(120deg,#172a5a,#5746a8);color:#fff;margin-bottom:16px}.feedback-hero h1{margin:0 0 7px}.feedback-hero p{margin:0;color:#e3e7f6}.feedback-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:16px}.feedback-metric,.feedback-panel{background:var(--panel-color);border:1px solid var(--border-color);border-radius:14px;padding:18px}.feedback-metric strong{display:block;color:#5746a8;font-size:26px}.feedback-metric span{font-size:12px;color:#718096}.feedback-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px}.feedback-panel h2{margin:0 0 15px;font-size:18px}.feedback-form{display:grid;gap:12px}.feedback-form label{display:grid;gap:6px;font-size:12px;font-weight:700;color:#45516a}.feedback-form input,.feedback-form select,.feedback-form textarea{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #d7dce8;border-radius:8px;background:var(--panel-color);color:var(--text-color);font:inherit}.feedback-form textarea{min-height:130px;resize:vertical}.feedback-form input[readonly]{background:#f5f6fa;color:#667085}.rating-control{display:flex;flex-direction:row-reverse;justify-content:flex-end;gap:5px;width:max-content}.rating-control input{position:absolute;opacity:0;width:1px;height:1px}.rating-control label{display:block;cursor:pointer;font-size:28px;color:#cbd0dc;line-height:1}.rating-control label:hover,.rating-control label:hover~label,.rating-control input:checked~label{color:#f2ac22}.form-check{display:flex!important;align-items:center;gap:8px!important}.form-check input{width:auto}.form-actions{display:flex;gap:9px;flex-wrap:wrap}.button{border:0;border-radius:8px;padding:10px 14px;background:#5746a8;color:#fff;text-decoration:none;font:inherit;font-weight:700;cursor:pointer}.button.secondary{background:#f0edff;color:#51419b}.ticket-list{display:grid;gap:10px}.ticket-card{padding:13px;border:1px solid #edf0f5;border-radius:10px}.ticket-title{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}.ticket-card h3{margin:0 0 5px;font-size:14px}.ticket-card p{margin:5px 0;color:#718096;font-size:12px}.badge{display:inline-block;padding:5px 8px;border-radius:99px;background:#f0edff;color:#51419b;font-size:10px;font-weight:800}.badge.resolved{background:#e5f5ec;color:#247044}.badge.in-progress{background:#eaf1ff;color:#315fa8}.badge.under-review{background:#fff3dc;color:#9a6500}.ticket-link{color:#51419b;font-size:12px;font-weight:800;text-decoration:none}.empty-state{padding:25px;text-align:center;color:#718096}.form-help{font-size:11px;color:#718096;font-weight:400}.rating-read{color:#efaa19;letter-spacing:2px}.rating-read .empty-star{color:#d7dce6}@media(max-width:850px){.feedback-layout{grid-template-columns:1fr}}@media(max-width:620px){.feedback-page{margin-top:8px}.feedback-hero{padding:21px}.feedback-metrics{grid-template-columns:1fr}.ticket-title{display:block}.ticket-title .badge{margin-top:7px}}
+</style>
+<main class="feedback-page">
+  <header class="feedback-hero"><h1>Feedback &amp; Support</h1><p>Share your experience, report an issue, and follow responses from our recruitment team.</p></header>
+  <section class="feedback-metrics" aria-label="Feedback summary">
+    <article class="feedback-metric"><strong>{{ feedback_counts.total }}</strong><span>Total feedback submitted</span></article>
+    <article class="feedback-metric"><strong>{{ feedback_counts.pending }}</strong><span>Pending responses</span></article>
+    <article class="feedback-metric"><strong>{{ feedback_counts.resolved }}</strong><span>Resolved complaints</span></article>
+  </section>
+  <div class="feedback-layout">
+    <section class="feedback-panel">
+      <h2>Tell us about your experience</h2>
+      <form class="feedback-form" method="post" enctype="multipart/form-data">
+        <label>Student name<input value="{{ user.first_name }} {{ user.last_name }}" readonly aria-readonly="true"></label>
+        <label>Email address<input type="email" value="{{ user.email }}" readonly aria-readonly="true"></label>
+        <label for="application_id">Related application <span class="form-help">Optional</span>
+          <select id="application_id" name="application_id"><option value="">General feedback (no application)</option>{% for application in applications %}<option value="{{ application.id }}">#{{ application.id }} · {{ application.job.title }}</option>{% endfor %}</select>
+        </label>
+        <label>Job position<input id="job_position" value="Not linked to an application" readonly aria-readonly="true"></label>
+        <label for="category">Feedback category<select id="category" name="category" required><option value="">Select a category</option>{% for category in categories %}<option value="{{ category }}">{{ category }}</option>{% endfor %}</select></label>
+        <fieldset style="border:0;padding:0;margin:0"><legend style="font-size:12px;font-weight:700;color:#45516a;margin-bottom:7px">Overall experience rating <span class="form-help">Required</span></legend>
+          <div class="rating-control" role="radiogroup" aria-label="Overall experience rating">
+            {% for value in range(1,6) %}<input id="rating-{{ value }}" type="radio" name="rating" value="{{ value }}" required><label for="rating-{{ value }}" aria-label="{{ value }} star{{ '' if value == 1 else 's' }}" title="{{ value }} star{{ '' if value == 1 else 's' }}">★</label>{% endfor %}
+          </div>
+        </fieldset>
+        <label for="subject">Feedback subject<input id="subject" name="subject" maxlength="160" required placeholder="A short summary"></label>
+        <label for="details">Detailed feedback / suggestions<textarea id="details" name="details" minlength="10" maxlength="5000" required placeholder="Tell us what happened and how we can improve (10–5,000 characters)."></textarea></label>
+        <label for="attachment">Attachment or screenshot <span class="form-help">Optional · PDF, PNG, JPG, WEBP, TXT · maximum 5 MB</span><input id="attachment" type="file" name="attachment" accept=".pdf,.png,.jpg,.jpeg,.webp,.txt"></label>
+        {% if anonymous_enabled %}<label class="form-check"><input type="checkbox" name="is_anonymous"> Submit anonymously <span class="form-help">Your name and email will be hidden from staff.</span></label>{% endif %}
+        <div class="form-actions"><button class="button" type="submit">Submit feedback</button><a class="button secondary" href="{{ url_for('main.student_dashboard') }}">Cancel</a></div>
+      </form>
+    </section>
+    <section class="feedback-panel">
+      <h2>Your feedback history</h2>
+      <div class="ticket-list">
+        {% for ticket in tickets %}
+        <article class="ticket-card">
+          <div class="ticket-title"><div><h3>{{ ticket.subject }}</h3><span class="form-help">{{ ticket.ticket_id }} · {{ ticket.category }}</span></div><span class="badge {{ ticket.status|lower|replace(' ','-') }}">{{ ticket.status }}</span></div>
+          <p><span class="rating-read" aria-label="{{ ticket.rating }} out of 5 stars">{% for _ in range(ticket.rating) %}★{% endfor %}<span class="empty-star">{% for _ in range(5-ticket.rating) %}★{% endfor %}</span></span> · Submitted {{ ticket.created_at.strftime('%b %d, %Y') }}</p>
+          <a class="ticket-link" href="{{ url_for('main.student_feedback_ticket', feedback_id=ticket.id) }}">View ticket and responses →</a>
+        </article>
+        {% else %}<div class="empty-state">No feedback tickets yet. Your submissions will appear here.</div>{% endfor %}
+      </div>
+    </section>
+  </div>
+</main>
+<script>
+(() => {
+  const applicationJobs = {{ applications_json|tojson }};
+  const applicationSelect = document.getElementById('application_id');
+  const jobPosition = document.getElementById('job_position');
+  applicationSelect.addEventListener('change', () => {
+    jobPosition.value = applicationJobs[applicationSelect.value] || 'Not linked to an application';
+  });
+})();
+</script>
+{% endblock %}

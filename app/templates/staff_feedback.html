@@ -1,0 +1,66 @@
+{% extends 'base.html' %}
+{% block title %}Feedback Management{% endblock %}
+{% block topbar_title %}Feedback Management{% endblock %}
+{% block content %}
+<style>
+.staff-feedback{max-width:1320px;margin:18px auto 36px;color:#17233d}.staff-hero{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;padding:24px 26px;background:linear-gradient(120deg,#172a5a,#5746a8);border-radius:15px;color:#fff;margin-bottom:16px}.staff-hero h1{margin:0 0 6px}.staff-hero p{margin:0;color:#e3e7f6}.staff-actions{display:flex;gap:8px;flex-wrap:wrap}.button{display:inline-block;border:0;border-radius:8px;padding:10px 13px;background:#5746a8;color:#fff;text-decoration:none;font:inherit;font-weight:700;cursor:pointer}.button.light{background:#fff;color:#51419b}.metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin-bottom:15px}.metric,.panel{background:var(--panel-color);border:1px solid var(--border-color);border-radius:12px;padding:16px}.metric span{display:block;color:#718096;font-size:10px;text-transform:uppercase;letter-spacing:.05em}.metric strong{display:block;margin-top:8px;color:#5746a8;font-size:23px}.chart-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:15px}.chart-box{position:relative;height:260px}.panel h2{margin:0 0 14px;font-size:17px}.filter-form{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;align-items:end;margin-bottom:12px}.filter-form label{display:grid;gap:5px;color:#627086;font-size:11px;font-weight:700}.filter-form input,.filter-form select{min-width:0;width:100%;box-sizing:border-box;padding:9px;border:1px solid #d7dce8;border-radius:8px;background:var(--panel-color);color:var(--text-color);font:inherit}.filter-actions{display:flex;gap:7px}.table-wrap{overflow:auto}table{width:100%;min-width:850px;border-collapse:collapse}th,td{text-align:left;padding:11px 9px;border-bottom:1px solid #edf0f5;vertical-align:top;font-size:12px}th{font-size:10px;color:#718096;text-transform:uppercase;letter-spacing:.04em}.student-name{font-weight:700}.muted{color:#718096;font-size:11px}.badge{display:inline-block;padding:5px 8px;border-radius:999px;background:#f0edff;color:#51419b;font-size:10px;font-weight:800}.badge.resolved{background:#e5f5ec;color:#247044}.badge.in-progress{background:#eaf1ff;color:#315fa8}.badge.under-review{background:#fff3dc;color:#9a6500}.badge.submitted{background:#f2f3f6;color:#536176}.ticket-link{color:#51419b;font-weight:800;text-decoration:none}.empty{padding:26px;text-align:center;color:#718096}.setting-box{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}.setting-box form{display:flex;align-items:center;gap:10px}.setting-box label{font-size:12px;font-weight:700}@media(max-width:950px){.metrics{grid-template-columns:repeat(3,minmax(0,1fr))}.filter-form{grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:650px){.staff-hero{display:block}.staff-actions{margin-top:14px}.chart-grid{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.filter-form{grid-template-columns:1fr 1fr}.setting-box{display:block}.setting-box form{margin-top:10px}}
+</style>
+<main class="staff-feedback">
+  <header class="staff-hero"><div><h1>Student Feedback &amp; Support</h1><p>Review candidate feedback, respond to support requests, and track satisfaction.</p></div><div class="staff-actions"><a class="button light" href="{{ url_for('main.export_feedback_csv', **filters) }}">Export CSV</a></div></header>
+  {% if user.role == 'admin' %}
+  <section class="panel setting-box"><div><strong>Anonymous feedback</strong><div class="muted">Allow students to hide their identity from staff on new submissions.</div></div><form method="post" action="{{ url_for('main.update_feedback_settings') }}"><label><input type="checkbox" name="anonymous_enabled" {{ 'checked' if anonymous_enabled else '' }}> Enabled</label><button class="button" type="submit">Save setting</button></form></section>
+  {% endif %}
+  <section class="metrics" aria-label="Feedback analytics">
+    <article class="metric"><span>Total received</span><strong>{{ metrics.total }}</strong></article>
+    <article class="metric"><span>Average rating</span><strong>{{ metrics.average_rating }} / 5</strong></article>
+    <article class="metric"><span>Positive (4–5)</span><strong>{{ metrics.positive }}</strong></article>
+    <article class="metric"><span>Neutral (3)</span><strong>{{ metrics.neutral }}</strong></article>
+    <article class="metric"><span>Negative (1–2)</span><strong>{{ metrics.negative }}</strong></article>
+    <article class="metric"><span>Resolved / pending</span><strong>{{ metrics.resolved }} / {{ metrics.pending }}</strong></article>
+  </section>
+  <section class="chart-grid">
+    <article class="panel"><h2>Category distribution</h2><div class="chart-box"><canvas id="categoryChart"></canvas></div></article>
+    <article class="panel"><h2>Monthly feedback trend</h2><div class="chart-box"><canvas id="monthlyChart"></canvas></div></article>
+  </section>
+  <section class="panel">
+    <h2>Feedback tickets</h2>
+    <form class="filter-form" method="get" action="{{ url_for('main.staff_feedback') }}">
+      <label>Search name or ticket ID<input name="search" value="{{ filters.get('search','') }}" placeholder="Name or FB-…"></label>
+      <label>Category<select name="category"><option value="">All categories</option>{% for category in categories %}<option value="{{ category }}" {{ 'selected' if filters.get('category') == category else '' }}>{{ category }}</option>{% endfor %}</select></label>
+      <label>Status<select name="status"><option value="">All statuses</option>{% for status in statuses %}<option value="{{ status }}" {{ 'selected' if filters.get('status') == status else '' }}>{{ status }}</option>{% endfor %}</select></label>
+      <label>Rating<select name="rating"><option value="">Any rating</option>{% for value in range(1,6) %}<option value="{{ value }}" {{ 'selected' if filters.get('rating') == value|string else '' }}>{{ value }} star{{ '' if value == 1 else 's' }}</option>{% endfor %}</select></label>
+      <label>From<input type="date" name="date_from" value="{{ filters.get('date_from','') }}"></label>
+      <label>To<input type="date" name="date_to" value="{{ filters.get('date_to','') }}"></label>
+      <div class="filter-actions"><button class="button" type="submit">Apply filters</button><a class="button" style="background:#edf0f5;color:#475569" href="{{ url_for('main.staff_feedback') }}">Clear</a></div>
+    </form>
+    {% if tickets %}<div class="table-wrap"><table><thead><tr><th>Ticket</th><th>Student</th><th>Category / Rating</th><th>Subject</th><th>Job</th><th>Status</th><th>Submitted</th><th>Assigned to</th><th></th></tr></thead><tbody>
+      {% for ticket in tickets %}<tr>
+        <td><strong>{{ ticket.ticket_id }}</strong></td>
+        <td>{% if ticket.is_anonymous %}<span class="student-name">Anonymous</span>{% elif ticket.student %}<span class="student-name">{{ ticket.student.first_name }} {{ ticket.student.last_name }}</span><br><span class="muted">{{ ticket.student.email }}</span>{% else %}<span class="muted">Account deleted</span>{% endif %}</td>
+        <td>{{ ticket.category }}<br><span class="muted">{{ ticket.rating }} / 5 stars</span></td>
+        <td>{{ ticket.subject }}</td><td>{{ ticket.application.job.title if ticket.application else 'General feedback' }}</td>
+        <td><span class="badge {{ ticket.status|lower|replace(' ','-') }}">{{ ticket.status }}</span></td>
+        <td>{{ ticket.created_at.strftime('%b %d, %Y') }}</td><td>{{ (ticket.assignee.first_name ~ ' ' ~ ticket.assignee.last_name) if ticket.assignee else 'Unassigned' }}</td>
+        <td><a class="ticket-link" href="{{ url_for('main.staff_feedback_ticket', feedback_id=ticket.id) }}">Open →</a></td>
+      </tr>{% endfor %}
+    </tbody></table></div>{% else %}<div class="empty">No feedback tickets match your filters.</div>{% endif %}
+  </section>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script>
+(() => {
+  if (!window.Chart) return;
+  const categories = {{ metrics.category_counts|tojson }};
+  new Chart(document.getElementById('categoryChart'), {
+    type: 'doughnut',
+    data: {labels: Object.keys(categories), datasets: [{data: Object.values(categories), backgroundColor: ['#5746a8','#8e7ad6','#b7a9e8','#315fa8','#5b88cb','#8ab0dc','#d0d9eb']}]},
+    options: {responsive: true, maintainAspectRatio: false}
+  });
+  new Chart(document.getElementById('monthlyChart'), {
+    type: 'line',
+    data: {labels: {{ metrics.month_labels|tojson }}, datasets: [{label: 'Tickets', data: {{ metrics.month_counts|tojson }}, borderColor: '#5746a8', backgroundColor: 'rgba(87,70,168,.12)', fill: true, tension: .3}]},
+    options: {responsive: true, maintainAspectRatio: false, scales: {y: {beginAtZero: true, ticks: {precision: 0}}}}
+  });
+})();
+</script>
+{% endblock %}
