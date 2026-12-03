@@ -20,7 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from . import db, applications_collection
 from .models import User, Job, Application, Interview, InterviewFeedback, InterviewQuestionSet, FeedbackTicket, FeedbackResponse, FeedbackSettings
-from .utils import allowed_file, evaluate_cv, extract_score, generate_interview_questions, generate_interview_followup, evaluate_interview_transcript, generate_feedback, convert_keys_to_strings, extract_resume_text, rank_resume_comparison, evaluate_interview_response
+from .utils import allowed_file, evaluate_cv, extract_score, generate_interview_questions, generate_interview_followup, evaluate_interview_transcript, analyze_feedback_sentiment, generate_feedback, convert_keys_to_strings, extract_resume_text, rank_resume_comparison, evaluate_interview_response
 
 main = Blueprint('main', __name__)
 
@@ -1019,6 +1019,13 @@ def student_feedback():
         if anonymous_requested and not settings.anonymous_enabled:
             flash('Anonymous feedback is not currently enabled.', 'danger')
             return redirect(url_for('main.student_feedback'))
+        sentiment_requested = request.form.get('sentiment_opt_in') == 'on'
+        if sentiment_requested and not (
+            current_app.config.get('FEEDBACK_AI_SENTIMENT_ENABLED')
+            and current_app.config.get('API_TOKEN')
+        ):
+            flash('AI sentiment analysis is not currently available.', 'warning')
+            return redirect(url_for('main.student_feedback'))
 
         upload = request.files.get('attachment')
         attachment_name = None
@@ -1045,6 +1052,7 @@ def student_feedback():
             subject=subject,
             details=details,
             is_anonymous=anonymous_requested,
+            sentiment_opt_in=sentiment_requested,
             attachment_name=attachment_name,
         )
         db.session.add(ticket)
@@ -1060,6 +1068,13 @@ def student_feedback():
             current_app.logger.exception('Could not save student feedback.')
             flash('We could not save your feedback right now. Please try again.', 'danger')
             return redirect(url_for('main.student_feedback'))
+        if sentiment_requested:
+            ticket.sentiment_label = analyze_feedback_sentiment(category, subject, details)
+            try:
+                db.session.commit()
+            except SQLAlchemyError:
+                db.session.rollback()
+                current_app.logger.exception('Could not save optional feedback sentiment for ticket %s.', ticket.ticket_id)
         _notify_feedback_staff(ticket)
         _notify_feedback_student(
             ticket,
@@ -1085,6 +1100,10 @@ def student_feedback():
         feedback_counts=feedback_counts,
         categories=sorted(FEEDBACK_CATEGORIES),
         anonymous_enabled=settings.anonymous_enabled,
+        sentiment_enabled=(
+            current_app.config.get('FEEDBACK_AI_SENTIMENT_ENABLED')
+            and current_app.config.get('API_TOKEN')
+        ),
     )
 
 

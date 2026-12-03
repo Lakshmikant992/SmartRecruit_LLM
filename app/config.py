@@ -27,6 +27,7 @@ class Config:
     UPLOAD_FOLDER_PHOTOS = os.path.join('app', 'static', 'uploads', 'photos')
     FEEDBACK_UPLOAD_FOLDER = os.environ.get('FEEDBACK_UPLOAD_FOLDER', 'feedback_uploads')
     FEEDBACK_MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
+    FEEDBACK_AI_SENTIMENT_ENABLED = os.environ.get('FEEDBACK_AI_SENTIMENT_ENABLED', 'false').lower() == 'true'
     API_TOKEN = os.environ.get('API_TOKEN', '')
     API_URL = os.environ.get(
         'API_URL',

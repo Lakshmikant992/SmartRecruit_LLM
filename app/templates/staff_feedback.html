@@ -33,11 +33,11 @@
       <label>To<input type="date" name="date_to" value="{{ filters.get('date_to','') }}"></label>
       <div class="filter-actions"><button class="button" type="submit">Apply filters</button><a class="button" style="background:#edf0f5;color:#475569" href="{{ url_for('main.staff_feedback') }}">Clear</a></div>
     </form>
-    {% if tickets %}<div class="table-wrap"><table><thead><tr><th>Ticket</th><th>Student</th><th>Category / Rating</th><th>Subject</th><th>Job</th><th>Status</th><th>Submitted</th><th>Assigned to</th><th></th></tr></thead><tbody>
+    {% if tickets %}<div class="table-wrap"><table><thead><tr><th>Ticket</th><th>Student</th><th>Category / Rating</th><th>AI sentiment</th><th>Subject</th><th>Job</th><th>Status</th><th>Submitted</th><th>Assigned to</th><th></th></tr></thead><tbody>
       {% for ticket in tickets %}<tr>
         <td><strong>{{ ticket.ticket_id }}</strong></td>
         <td>{% if ticket.is_anonymous %}<span class="student-name">Anonymous</span>{% elif ticket.student %}<span class="student-name">{{ ticket.student.first_name }} {{ ticket.student.last_name }}</span><br><span class="muted">{{ ticket.student.email }}</span>{% else %}<span class="muted">Account deleted</span>{% endif %}</td>
-        <td>{{ ticket.category }}<br><span class="muted">{{ ticket.rating }} / 5 stars</span></td>
+        <td>{{ ticket.category }}<br><span class="muted">{{ ticket.rating }} / 5 stars</span></td><td>{{ ticket.sentiment_label|capitalize if ticket.sentiment_label else 'Not analyzed' }}</td>
         <td>{{ ticket.subject }}</td><td>{{ ticket.application.job.title if ticket.application else 'General feedback' }}</td>
         <td><span class="badge {{ ticket.status|lower|replace(' ','-') }}">{{ ticket.status }}</span></td>
         <td>{{ ticket.created_at.strftime('%b %d, %Y') }}</td><td>{{ (ticket.assignee.first_name ~ ' ' ~ ticket.assignee.last_name) if ticket.assignee else 'Unassigned' }}</td>

@@ -32,6 +32,7 @@
         <label for="details">Detailed feedback / suggestions<textarea id="details" name="details" minlength="10" maxlength="5000" required placeholder="Tell us what happened and how we can improve (10–5,000 characters)."></textarea></label>
         <label for="attachment">Attachment or screenshot <span class="form-help">Optional · PDF, PNG, JPG, WEBP, TXT · maximum 5 MB</span><input id="attachment" type="file" name="attachment" accept=".pdf,.png,.jpg,.jpeg,.webp,.txt"></label>
         {% if anonymous_enabled %}<label class="form-check"><input type="checkbox" name="is_anonymous"> Submit anonymously <span class="form-help">Your name and email will be hidden from staff.</span></label>{% endif %}
+        {% if sentiment_enabled %}<label class="form-check"><input type="checkbox" name="sentiment_opt_in"> Allow optional AI sentiment analysis <span class="form-help">Only your category, subject, and feedback text are sent to the configured AI service. No account or application identifiers are included.</span></label>{% endif %}
         <div class="form-actions"><button class="button" type="submit">Submit feedback</button><a class="button secondary" href="{{ url_for('main.student_dashboard') }}">Cancel</a></div>
       </form>
     </section>

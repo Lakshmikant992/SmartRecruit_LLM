@@ -191,6 +191,15 @@ def ensure_db_schema():
         if 'config' not in question_set_columns:
             _add_missing_column('interview_question_sets', 'config', "config TEXT DEFAULT '{}'")
 
+    if 'feedback_tickets' in tables:
+        feedback_columns = {col['name'] for col in inspector.get_columns('feedback_tickets')}
+        for column_name, column_sql in {
+            'sentiment_opt_in': 'sentiment_opt_in BOOLEAN NOT NULL DEFAULT 0',
+            'sentiment_label': 'sentiment_label VARCHAR(12)',
+        }.items():
+            if column_name not in feedback_columns:
+                _add_missing_column('feedback_tickets', column_name, column_sql)
+
     db.session.commit()
 
 

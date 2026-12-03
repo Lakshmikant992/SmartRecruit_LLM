@@ -135,6 +135,8 @@ class FeedbackTicket(db.Model):
     subject = db.Column(db.String(160), nullable=False)
     details = db.Column(db.Text, nullable=False)
     is_anonymous = db.Column(db.Boolean, nullable=False, default=False)
+    sentiment_opt_in = db.Column(db.Boolean, nullable=False, default=False)
+    sentiment_label = db.Column(db.String(12), nullable=True)
     attachment_name = db.Column(db.String(255), nullable=True)
     status = db.Column(db.String(20), nullable=False, default='Submitted')
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)

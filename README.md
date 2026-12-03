@@ -106,6 +106,11 @@ SMTP is not configured. Administrators control whether new student submissions
 may be anonymous from the feedback management page; anonymous tickets remain
 associated with the student's account for private ticket tracking, while the
 student's name and email are hidden from staff views and exports.
+Optional AI sentiment is disabled by default. To offer it, configure the existing
+`API_TOKEN` and `API_URL`, set `FEEDBACK_AI_SENTIMENT_ENABLED=true`, and students
+must separately opt in on each submission. Only the feedback category, subject,
+and text are sent to the configured Hugging Face endpoint; sentiment labels are
+stored as assistive metadata and staff should review the original feedback.
 
 ---
 

@@ -360,6 +360,42 @@ Transcript:
         logging.warning('AI transcript evaluation unavailable: %s', exc)
         return None
 
+
+def analyze_feedback_sentiment(category, subject, details):
+    """Classify opted-in feedback without including account or application identifiers."""
+    if not current_app.config.get('API_TOKEN'):
+        logging.info('Feedback sentiment analysis skipped because API_TOKEN is not configured.')
+        return None
+    prompt = f"""Classify the sentiment of the following student feedback as exactly one of positive, neutral, or negative. Judge the tone and satisfaction expressed, not the student's identity or protected traits. Return only a JSON object with one field named sentiment whose value is positive, neutral, or negative.
+
+Category: {category[:80]}
+Subject: {subject[:160]}
+Feedback: {details[:5000]}
+"""
+    headers = {
+        'Authorization': f"Bearer {current_app.config.get('API_TOKEN', '')}",
+        'Content-Type': 'application/json',
+    }
+    data = {'inputs': prompt, 'parameters': {'max_new_tokens': 40, 'temperature': 0, 'do_sample': False}}
+    try:
+        response = requests.post(
+            current_app.config['API_URL'], headers=headers, json=data, timeout=20
+        )
+        response.raise_for_status()
+        result = response.json()
+        generated_text = result[0].get('generated_text', '') if isinstance(result, list) and result else ''
+        start, end = generated_text.find('{'), generated_text.rfind('}')
+        if start < 0 or end < start:
+            raise ValueError('Sentiment analysis did not return JSON.')
+        sentiment = json.loads(generated_text[start:end + 1]).get('sentiment')
+        if sentiment not in {'positive', 'neutral', 'negative'}:
+            raise ValueError('Sentiment analysis returned an invalid label.')
+        return sentiment
+    except (requests.RequestException, ValueError, TypeError, KeyError, IndexError, json.JSONDecodeError) as exc:
+        logging.warning('Feedback sentiment analysis unavailable: %s', exc)
+        return None
+
+
 def generate_feedback(question_text, response_text, job_description, max_retries=10):
     """
     Generates feedback based on the candidate's response to an interview question, the question itself, and the job description, and generates a score out of 10 at the end.
