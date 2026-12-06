@@ -62,6 +62,27 @@ To set up the RucRut application locally, follow these steps:
    ```
    The application will be available on `http://localhost:5000`.
 
+For local development, sessions use Flask's signed secure-cookie backend by
+default. Set `SESSION_TYPE=filesystem`, `SESSION_TYPE=redis`, or
+`SESSION_TYPE=sqlalchemy` only when you need a server-side session backend.
+Production deployments should always set a strong `SECRET_KEY`.
+
+### Account and candidate features
+
+- Public registration supports Student, Recruiter, and Hiring Manager roles.
+- Administrator accounts must be provisioned by an existing administrator.
+- Password reset requests send one-hour secure links when SMTP is configured.
+- Candidates can save jobs, complete profiles, upload resumes, apply, track applications,
+  submit feedback tickets, and open scheduled AI interviews.
+
+### Tests
+
+Run the focused Flask test suite with:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
 6. **Access MongoDB**:
    - Ensure MongoDB is running, and it's properly configured in the `.env` file.
 

@@ -1,5 +1,7 @@
 {% extends 'base.html' %}
 {% block title %}Admin Dashboard{% endblock %}
+{% block topbar_title %}Admin workspace{% endblock %}
+{% block breadcrumb %}Administration{% endblock %}
 {% block content %}
 <style>
   .admin-shell { max-width: 1400px; margin: 0 auto; color: var(--text-color); }
@@ -90,6 +92,73 @@
   @media(max-width:900px){body:has(.admin-shell) nav{width:76px;padding:20px 10px}body:has(.admin-shell) nav .logo-image img{width:45px}body:has(.admin-shell) .dashboard{left:76px;width:calc(100% - 76px);padding:0 20px 28px}body:has(.admin-shell) .dashboard .top{left:76px;width:calc(100% - 76px);padding:0 20px}}
   @media(max-width:650px){body:has(.admin-shell) nav,body:has(.admin-shell) nav.close{width:min(290px,86vw)}body:has(.admin-shell) .dashboard,body:has(.admin-shell) nav.close ~ .dashboard{left:0;width:100%;padding:0 14px 28px}body:has(.admin-shell) .dashboard .top,body:has(.admin-shell) nav.close ~ .dashboard .top{left:0;width:100%;padding:0 14px}.admin-topbar-title,.admin-topbar-actions{display:none}}
 </style>
+<style>
+  body:has(.admin-shell) { background:var(--surface-muted); color:var(--text-color); }
+  body:has(.admin-shell) nav { width:var(--sidebar-width); padding:22px 16px; background:var(--surface); }
+  body:has(.admin-shell) nav .logo-image img { width:184px; }
+  body:has(.admin-shell) .dashboard, body:has(.admin-shell) nav.close ~ .dashboard { left:var(--sidebar-width); width:calc(100% - var(--sidebar-width)); padding:0 var(--shell-gap) 40px; background:var(--surface-muted); }
+  body:has(.admin-shell) .dashboard .top, body:has(.admin-shell) nav.close ~ .dashboard .top { left:var(--sidebar-width); width:calc(100% - var(--sidebar-width)); padding:12px var(--shell-gap); }
+  body:has(.admin-shell) .dash-content { padding-top:106px; }
+  .admin-shell { max-width:1480px; margin:0 auto; color:var(--text-color); }
+  .admin-header { align-items:center; margin-bottom:22px; }
+  .admin-header h1 { color:var(--navy); font-size:clamp(23px,3vw,30px); font-weight:700; letter-spacing:-.035em; }
+  body.dark .admin-header h1 { color:#e2e8f0; }
+  .admin-header p { margin-top:7px; color:var(--black-light-color); line-height:1.6; }
+  .admin-nav { gap:22px; overflow-x:auto; margin:0 0 22px; border-bottom:1px solid var(--border-color); }
+  .admin-nav a { flex:0 0 auto; border:0; border-radius:0; padding:0 0 13px; background:transparent; color:var(--black-light-color); }
+  .admin-nav a:hover, .admin-nav a.active { color:var(--blue); background:transparent; }
+  .admin-nav a.active { border:0; }
+  .metric-grid { grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px; margin-bottom:16px; }
+  .admin-shell .metric-card, .admin-shell .panel { border:1px solid var(--border-color); border-radius:14px; background:var(--surface); box-shadow:0 2px 8px rgba(15,23,42,.035); }
+  .admin-shell .metric-card { min-height:112px; padding:17px 18px; }
+  .admin-shell .metric-card span { color:var(--black-light-color); font-size:10px; letter-spacing:.075em; }
+  .admin-shell .metric-card strong { margin-top:10px; color:var(--navy); font-size:27px; font-weight:700; }
+  body.dark .admin-shell .metric-card strong { color:#e2e8f0; }
+  .admin-insights { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin:0 0 18px; }
+  .admin-insight { padding:13px 15px; border:1px solid var(--border-color); border-radius:12px; background:var(--surface); color:var(--black-light-color); font-size:12px; }
+  .admin-insight strong { display:block; margin-top:4px; color:var(--navy); font-size:18px; }
+  body.dark .admin-insight strong { color:#e2e8f0; }
+  .chart-grid { grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; margin-bottom:18px; }
+  .admin-shell .panel { padding:18px; }
+  .admin-shell .panel h2 { color:var(--navy); font-size:16px; font-weight:700; }
+  body.dark .admin-shell .panel h2 { color:#e2e8f0; }
+  .chart-box { height:230px; }
+  .admin-shell input, .admin-shell select, .admin-shell textarea { border-color:var(--border-color); border-radius:9px; background:var(--surface); color:var(--text-color); }
+  .admin-shell button, .admin-shell .button { border-radius:9px; background:var(--blue); transition:var(--tran-03); }
+  .admin-shell button:hover, .admin-shell .button:hover { background:#1d4ed8; }
+  .admin-shell button.secondary, .admin-shell .button.secondary { background:#eff6ff; color:#1d4ed8; }
+  .admin-shell button.danger { background:#b91c1c; }
+  .admin-shell table { min-width:720px; border-collapse:collapse; border-spacing:0; }
+  .admin-shell th { background:transparent; color:#64748b; font-size:10px; }
+  .admin-shell td { border-bottom:1px solid var(--border-color); background:transparent; color:var(--text-color); }
+  .admin-shell td:first-child { padding-left:16px; border-left:0; border-radius:0; }
+  .admin-shell tbody td:first-child:before { display:none; }
+  .admin-shell .table-wrap tr:hover td { background:var(--surface-muted); }
+  .admin-shell .toolbar form:before { display:none; }
+  .admin-shell .toolbar input { margin-left:0; }
+  @media(max-width:1050px) {
+    body:has(.admin-shell) nav, body:has(.admin-shell) nav.close { width:76px; padding:20px 10px; }
+    body:has(.admin-shell) nav .logo-image img, body:has(.admin-shell) nav.close .logo-image img { width:42px; }
+    body:has(.admin-shell) nav .link-name, body:has(.admin-shell) nav.close .link-name { opacity:0; pointer-events:none; }
+    body:has(.admin-shell) .dashboard, body:has(.admin-shell) nav.close ~ .dashboard { left:76px; width:calc(100% - 76px); padding:0 20px 28px; }
+    body:has(.admin-shell) .dashboard .top, body:has(.admin-shell) nav.close ~ .dashboard .top { left:76px; width:calc(100% - 76px); padding:12px 20px; }
+    .metric-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .chart-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  }
+  @media(max-width:650px) {
+    body:has(.admin-shell) nav, body:has(.admin-shell) nav.close { width:min(290px,86vw); padding:22px 16px; }
+    body:has(.admin-shell) nav .logo-image img, body:has(.admin-shell) nav.close .logo-image img { width:180px; }
+    body:has(.admin-shell) nav .link-name, body:has(.admin-shell) nav.close .link-name { opacity:1; pointer-events:auto; }
+    body:has(.admin-shell) .dashboard, body:has(.admin-shell) nav.close ~ .dashboard { left:0; width:100%; padding:0 14px 28px; }
+    body:has(.admin-shell) .dashboard .top, body:has(.admin-shell) nav.close ~ .dashboard .top { left:0; width:100%; padding:9px 14px; }
+    body:has(.admin-shell) .dash-content { padding-top:84px; }
+    .admin-header { display:block; }
+    .admin-header > .muted { display:none; }
+    .metric-grid, .chart-grid, .admin-insights { grid-template-columns:1fr; }
+    .admin-nav { gap:16px; }
+    .admin-shell .toolbar form { justify-content:flex-start; }
+  }
+</style>
 <div class="admin-shell">
   <header class="admin-header">
     <div><h1>Admin control center</h1><p>Monitor recruitment activity and keep access, users, jobs, and interviews aligned.</p></div>
@@ -104,15 +173,24 @@
 
   {% if section == 'overview' or section == 'reports' %}
   <section class="metric-grid">
-    <div class="metric-card"><span>Total candidates</span><strong>{{ total_candidates }}</strong></div>
-    <div class="metric-card"><span>Total recruiters</span><strong>{{ total_recruiters }}</strong></div>
-    <div class="metric-card"><span>Active jobs</span><strong>{{ active_jobs }}</strong></div>
-    <div class="metric-card"><span>Completed today</span><strong>{{ completed_today }}</strong></div>
-    <div class="metric-card"><span>Pending access</span><strong>{{ pending_access }}</strong></div>
+    <div class="metric-card"><span>Total users</span><strong>{{ admin_stats.total_users }}</strong></div>
+    <div class="metric-card"><span>Total recruiters</span><strong>{{ admin_stats.total_recruiters }}</strong></div>
+    <div class="metric-card"><span>Total students</span><strong>{{ admin_stats.total_students }}</strong></div>
+    <div class="metric-card"><span>Total jobs</span><strong>{{ admin_stats.total_jobs }}</strong></div>
+    <div class="metric-card"><span>Total applications</span><strong>{{ admin_stats.total_applications }}</strong></div>
+    <div class="metric-card"><span>Active jobs</span><strong>{{ admin_stats.active_jobs }}</strong></div>
+    <div class="metric-card"><span>Shortlisted candidates</span><strong>{{ admin_stats.shortlisted }}</strong></div>
+    <div class="metric-card"><span>Hired candidates</span><strong>{{ admin_stats.hired }}</strong></div>
+  </section>
+  <section class="admin-insights" aria-label="Recruitment conversion rates">
+    <div class="admin-insight">AI screening coverage<strong>{{ admin_rates.screening }}%</strong></div>
+    <div class="admin-insight">Interview completion rate<strong>{{ admin_rates.interviews }}%</strong></div>
+    <div class="admin-insight">Application to hire rate<strong>{{ admin_rates.hiring }}%</strong></div>
   </section>
   <section class="chart-grid">
     <div class="panel"><h2>Hiring pipeline</h2><div class="chart-box"><canvas id="pipelineChart"></canvas></div></div>
-    <div class="panel"><h2>Completion and screening rates</h2><div class="chart-box"><canvas id="rateChart"></canvas></div></div>
+    <div class="panel"><h2>User and job growth</h2><div class="chart-box"><canvas id="growthChart"></canvas></div></div>
+    <div class="panel"><h2>Applications and hires</h2><div class="chart-box"><canvas id="hiringTrendChart"></canvas></div></div>
   </section>
   {% endif %}
 
@@ -140,10 +218,11 @@
 </div>
 {% if section == 'overview' or section == 'reports' %}<script src="https://cdn.jsdelivr.net/npm/chart.js"></script><script>
 const pipeline = {{ pipeline|tojson }};
-new Chart(document.getElementById('pipelineChart'), {type:'bar', data:{labels:['Applications','Screened','Completed interviews'],datasets:[{label:'Candidates',data:[pipeline.applications,pipeline.screened,pipeline.interviews],backgroundColor:['#255f78','#5a8f72','#d18b42']}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{y:{beginAtZero:true}}}});
-const screenedRate = pipeline.applications ? Math.round(pipeline.screened / pipeline.applications * 100) : 0;
-const completionRate = pipeline.applications ? Math.round(pipeline.interviews / pipeline.applications * 100) : 0;
-new Chart(document.getElementById('rateChart'), {type:'line', data:{labels:['Screening pass rate','Interview completion rate'],datasets:[{label:'Rate',data:[screenedRate,completionRate],borderColor:'#255f78',backgroundColor:'rgba(37,95,120,.12)',fill:true,tension:.25}]},options:{responsive:true,maintainAspectRatio:false,scales:{y:{beginAtZero:true,max:100,ticks:{callback:value => value+'%'}}}}});
+const trends = {{ admin_trends|tojson }};
+const chartOptions = {responsive:true,maintainAspectRatio:false,plugins:{legend:{labels:{usePointStyle:true,boxWidth:8}}},scales:{y:{beginAtZero:true,ticks:{precision:0},grid:{color:'rgba(148,163,184,.16)'}},x:{grid:{display:false}}}};
+new Chart(document.getElementById('pipelineChart'), {type:'bar', data:{labels:['Applications','Screened','Completed interviews'],datasets:[{label:'Candidates',data:[pipeline.applications,pipeline.screened,pipeline.interviews],backgroundColor:['#2563eb','#7c3aed','#10b981'],borderRadius:7}]},options:{...chartOptions,plugins:{legend:{display:false}}}});
+new Chart(document.getElementById('growthChart'), {type:'line', data:{labels:trends.labels,datasets:[{label:'User registrations',data:trends.registrations,borderColor:'#2563eb',backgroundColor:'rgba(37,99,235,.10)',fill:true,tension:.35},{label:'Job postings',data:trends.jobs,borderColor:'#7c3aed',backgroundColor:'transparent',tension:.35}]},options:chartOptions});
+new Chart(document.getElementById('hiringTrendChart'), {type:'bar', data:{labels:trends.labels,datasets:[{label:'Applications',data:trends.applications,backgroundColor:'#93c5fd',borderRadius:6},{label:'Hires',data:trends.hires,backgroundColor:'#7c3aed',borderRadius:6}]},options:chartOptions});
 </script>{% endif %}
 <script>
 document.querySelectorAll('.admin-shell form').forEach(form => form.addEventListener('submit', () => {

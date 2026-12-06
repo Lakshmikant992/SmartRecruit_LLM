@@ -44,3 +44,45 @@ document.querySelectorAll("nav a").forEach(link => link.addEventListener("click"
     sidebar.classList.remove("mobile-open");
     navScrim?.classList.remove("visible");
 }));
+
+const currentUrl = new URL(window.location.href);
+document.querySelectorAll("#primary-navigation .nav-links a").forEach(link => {
+    const linkUrl = new URL(link.href, window.location.origin);
+    const isCurrent = linkUrl.pathname === currentUrl.pathname &&
+        linkUrl.searchParams.get("section") === currentUrl.searchParams.get("section");
+    if (isCurrent) link.setAttribute("aria-current", "page");
+});
+
+const navigationSearch = document.querySelector("[data-nav-search]");
+const navigationSearchStatus = document.querySelector(".navigation-search-status");
+navigationSearch?.addEventListener("input", () => {
+    const query = navigationSearch.value.trim().toLocaleLowerCase();
+    const links = [...document.querySelectorAll("#primary-navigation .nav-links li")];
+    let visibleCount = 0;
+    links.forEach(item => {
+        const matches = !query || item.textContent.toLocaleLowerCase().includes(query);
+        item.hidden = !matches;
+        if (matches) visibleCount += 1;
+    });
+    if (navigationSearchStatus) {
+        navigationSearchStatus.textContent = query && !visibleCount
+            ? "No navigation items match your search."
+            : query
+                ? `${visibleCount} navigation item${visibleCount === 1 ? "" : "s"} found.`
+                : "";
+    }
+});
+
+document.addEventListener("click", event => {
+    const profileDropdown = document.querySelector(".profile-dropdown");
+    if (profileDropdown && !profileDropdown.contains(event.target)) {
+        profileDropdown.removeAttribute("open");
+    }
+});
+
+const renderLucideIcons = () => window.lucide?.createIcons();
+if (document.readyState === "complete") {
+    renderLucideIcons();
+} else {
+    window.addEventListener("load", renderLucideIcons, {once: true});
+}

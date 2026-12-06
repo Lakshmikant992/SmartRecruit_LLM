@@ -1,6 +1,8 @@
 {% extends 'base.html' %}
 
-{% block title %}Job Dashboard{% endblock %}
+{% block title %}Recruiter Dashboard{% endblock %}
+{% block topbar_title %}Recruiter workspace{% endblock %}
+{% block breadcrumb %}Recruitment overview{% endblock %}
 
 {% block content %}
 <style>
@@ -147,23 +149,77 @@
 
 </style>
 
-
-<div class="dashboard-header">
-    <div style="display: flex;">
-        <i class="uil uil-dashboard icon"></i>
-        <h1 class="page-title">{{ user.company_name }} Dashboard</h1>
+<div class="recruiter-dashboard">
+  <section class="recruiter-hero">
+    <div>
+      <p class="recruiter-eyebrow">Recruitment overview</p>
+      <h1>Welcome back, {{ user.first_name }}</h1>
+      <p>Keep your hiring pipeline moving with a clear view of jobs, candidates, and interviews.</p>
+      <div class="recruiter-actions">
+        <a href="{{ url_for('main.my_jobs') }}"><i class="uil uil-plus" data-lucide="plus"></i> Manage job postings</a>
+        <a class="recruiter-action-secondary" href="{{ url_for('main.recruiter_applications') }}"><i class="uil uil-users-alt" data-lucide="users-round"></i> Review candidates</a>
+      </div>
     </div>
-    <div style="max-width: 250px;">
+    <div class="recruiter-hero-mark" aria-hidden="true"><i class="uil uil-user-check" data-lucide="user-check"></i></div>
+  </section>
+
+  <section class="recruiter-metrics" aria-label="Recruitment statistics">
+    <article class="recruiter-metric"><span class="recruiter-metric-icon"><i class="uil uil-briefcase" data-lucide="briefcase"></i></span><div><strong>{{ recruiter_stats.total_jobs }}</strong><span>Total jobs</span></div></article>
+    <article class="recruiter-metric"><span class="recruiter-metric-icon blue"><i class="uil uil-check-circle" data-lucide="circle-check"></i></span><div><strong>{{ recruiter_stats.active_jobs }}</strong><span>Active jobs</span></div></article>
+    <article class="recruiter-metric"><span class="recruiter-metric-icon purple"><i class="uil uil-users-alt" data-lucide="users-round"></i></span><div><strong>{{ recruiter_stats.applications }}</strong><span>Applications</span></div></article>
+    <article class="recruiter-metric"><span class="recruiter-metric-icon green"><i class="uil uil-star" data-lucide="star"></i></span><div><strong>{{ recruiter_stats.shortlisted }}</strong><span>AI shortlisted</span></div></article>
+    <article class="recruiter-metric"><span class="recruiter-metric-icon amber"><i class="uil uil-calendar-alt" data-lucide="calendar-days"></i></span><div><strong>{{ recruiter_stats.interviews }}</strong><span>Interviews</span></div></article>
+    <article class="recruiter-metric"><span class="recruiter-metric-icon green"><i class="uil uil-trophy" data-lucide="trophy"></i></span><div><strong>{{ recruiter_stats.hired }}</strong><span>Hired</span></div></article>
+    <article class="recruiter-metric"><span class="recruiter-metric-icon red"><i class="uil uil-times-circle" data-lucide="circle-x"></i></span><div><strong>{{ recruiter_stats.rejected }}</strong><span>Rejected</span></div></article>
+  </section>
+
+  <section class="recruiter-shortcuts" aria-label="Recruitment tools">
+    <a href="{{ url_for('main.resume_screening') }}"><i class="uil uil-robot" data-lucide="bot"></i><span><strong>AI resume screening</strong><small>Review matched candidates</small></span><i class="uil uil-arrow-right" data-lucide="arrow-right"></i></a>
+    <a href="{{ url_for('main.recruiter_interviews') }}"><i class="uil uil-comment-alt-lines" data-lucide="message-circle"></i><span><strong>AI interview screening</strong><small>Schedule and review sessions</small></span><i class="uil uil-arrow-right" data-lucide="arrow-right"></i></a>
+    <a href="{{ url_for('main.recruiter_interview_results') }}"><i class="uil uil-chart" data-lucide="chart-no-axes-column-increasing"></i><span><strong>Interview reports</strong><small>Compare candidate outcomes</small></span><i class="uil uil-arrow-right" data-lucide="arrow-right"></i></a>
+  </section>
+
+  <section class="recruiter-lists">
+    <div class="recruiter-list-panel">
+      <div class="recruiter-panel-heading"><div><h2>Upcoming interviews</h2><p>Your next scheduled candidate sessions</p></div><a href="{{ url_for('main.recruiter_interviews') }}">View all</a></div>
+      {% for interview in upcoming_interviews %}
+      <a class="recruiter-list-row" href="{{ url_for('main.recruiter_interview_results') }}">
+        <span class="recruiter-list-icon"><i class="uil uil-calendar-alt" data-lucide="calendar-days"></i></span>
+        <span class="recruiter-list-copy"><strong>{{ interview.application.user.first_name }} {{ interview.application.user.last_name }}</strong><small>{{ interview.application.job.title }}</small></span>
+        <span class="recruiter-list-meta">{{ interview.scheduled_at.strftime('%b %d, %H:%M') }}</span>
+      </a>
+      {% else %}
+      <div class="recruiter-empty"><i class="uil uil-calendar-slash" data-lucide="calendar-x"></i><strong>No upcoming interviews</strong><span>Scheduled candidate sessions will appear here.</span></div>
+      {% endfor %}
+    </div>
+    <div class="recruiter-list-panel">
+      <div class="recruiter-panel-heading"><div><h2>Recent applications</h2><p>Latest activity across your open roles</p></div><a href="{{ url_for('main.recruiter_applications') }}">View all</a></div>
+      {% for application in recent_applications %}
+      <a class="recruiter-list-row" href="{{ url_for('main.recruiter_applications') }}">
+        <span class="recruiter-avatar">{{ application.user.first_name[:1] }}{{ application.user.last_name[:1] }}</span>
+        <span class="recruiter-list-copy"><strong>{{ application.user.first_name }} {{ application.user.last_name }}</strong><small>{{ application.job.title }}</small></span>
+        <span class="recruiter-status">{{ application.status }}</span>
+      </a>
+      {% else %}
+      <div class="recruiter-empty"><i class="uil uil-users-alt" data-lucide="users-round"></i><strong>No applications yet</strong><span>New candidates will appear here as they apply.</span></div>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="recruiter-analytics-panel">
+    <div class="recruiter-panel-heading">
+      <div><h2>Candidate analytics</h2><p>Select a job to explore candidate performance.</p></div>
+      <div class="recruiter-job-select">
         <select id="jobSelect" class="form-select">
-            <option value="" selected>Select a Job...</option>
+            <option value="" selected>Select a job</option>
             {% for job in jobs %}
-            <option value="{{ job.id }}">{{ job.title }}</option>
+            <option value="{{ job.id }}">{{ job.title }}{% if not job.is_open %} · Closed{% endif %}</option>
             {% endfor %}
         </select>
+      </div>
     </div>
-</div>
-
-<div id="graphsContainer" class="row" style="display: none;">
+    <div id="analyticsStatus" class="recruiter-chart-status" role="status" aria-live="polite"></div>
+<div id="graphsContainer" class="recruiter-chart-grid" style="display: none;">
     <div class="col-md-6">
         <div class="graph-container">
             <h5>Top 3 Candidates</h5>
@@ -200,6 +256,8 @@
             </tbody>
         </table>
     </div>
+    </section>
+    </div>
 </div>
 
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
@@ -207,20 +265,38 @@
 <script>
         document.getElementById('jobSelect').addEventListener('change', function() {
             const jobId = this.value;
+            const status = document.getElementById('analyticsStatus');
+            const graphs = document.getElementById('graphsContainer');
+            const tables = document.getElementById('tablesContainer');
             if (jobId) {
-                fetch(`/get_job_data/${jobId}`)
-                    .then(response => response.json())
+                status.dataset.state = 'loading';
+                status.textContent = 'Loading candidate analytics...';
+                fetch(`/get_job_data/${encodeURIComponent(jobId)}`)
+                    .then(response => {
+                        if (!response.ok) throw new Error('Could not load analytics for this job.');
+                        return response.json();
+                    })
                     .then(data => {
-                        document.getElementById('graphsContainer').style.display = 'flex';
-                        document.getElementById('tablesContainer').style.display = 'block';
+                        graphs.style.display = 'flex';
+                        tables.style.display = 'block';
                         updateTopCandidatesGraph(data.topCandidates);
                         updateScoresGraph(data.allCandidates);
                         updateAgeGraph(data.ages);
                         updateQuestionsTable(data.questionsResponses);
+                        status.dataset.state = 'success';
+                        status.textContent = '';
+                    })
+                    .catch(error => {
+                        graphs.style.display = 'none';
+                        tables.style.display = 'none';
+                        status.dataset.state = 'error';
+                        status.textContent = error.message || 'Analytics could not be loaded. Please try again.';
                     });
             } else {
-                document.getElementById('graphsContainer').style.display = 'none';
-                document.getElementById('tablesContainer').style.display = 'none';
+                graphs.style.display = 'none';
+                tables.style.display = 'none';
+                status.dataset.state = '';
+                status.textContent = '';
             }
         });
     

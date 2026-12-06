@@ -208,6 +208,7 @@ def create_app():
 
     app = Flask(__name__)
     app.config.from_object(Config)
+    app.secret_key = app.config['SECRET_KEY']
     app.config['FEEDBACK_UPLOAD_FOLDER'] = os.path.abspath(
         os.path.join(app.instance_path, app.config['FEEDBACK_UPLOAD_FOLDER'])
     )
@@ -226,7 +227,8 @@ def create_app():
 
     db.init_app(app)  
     migrate.init_app(app, db)
-    sess.init_app(app)
+    if app.config['SESSION_TYPE'] not in {'secure_cookie', 'null'}:
+        sess.init_app(app)
 
     with app.app_context():
         from . import models

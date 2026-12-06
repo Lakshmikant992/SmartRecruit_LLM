@@ -86,7 +86,6 @@
                         <option value="recruiter">Recruiter</option>
                         <option value="hiring_manager">Hiring Manager</option>
                         <option value="student">Student</option>
-                        <option value="admin">Administrator</option>
                     </select>
                     <input type="text" name="company_name" placeholder="Company Name or University" />
                     <input type="email" name="email" placeholder="Email" required />
@@ -105,6 +104,7 @@
                     <input type="password" name="password" placeholder="Password" required />
                     <input type="hidden" name="action" value="signin" />
                     <button type="submit">Signin</button>
+                    <p style="margin-top:12px;text-align:center;"><a href="{{ url_for('main.forgot_password') }}" style="color:#315fa8;">Forgot password?</a></p>
                 </form>
             </div>
         </div>

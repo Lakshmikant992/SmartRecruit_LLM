@@ -2,7 +2,7 @@ Flask==3.1.1
 SQLAlchemy==2.0.36
 Flask-Migrate==4.1.0
 Flask-SQLAlchemy==3.1.1
-Flask-Session==0.8.0
+Flask-Session==0.5.0
 pymongo==4.15.1
 python-dotenv==1.0.0
 pdfplumber==0.11.4

@@ -5,6 +5,11 @@
     <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <script defer src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js"></script>
     <link rel="stylesheet" href="https://unicons.iconscout.com/release/v4.0.0/css/line.css">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
     <title>{% block title %}Home{% endblock %}</title>
@@ -14,89 +19,89 @@
     <nav id="primary-navigation" aria-label="Primary navigation">
         <div class="logo-name">
             <div class="logo-image">
-                <img src="{{ url_for('static', filename='images/logo.png') }}" alt="Logo">
+                <img src="{{ url_for('static', filename='Images/logo.png') }}" alt="SmartRecruit">
             </div>
         </div>
         <div class="menu-items">
             <ul class="nav-links">
-                <li><a href="{{ url_for('main.student_dashboard' if user and user.role == 'student' else 'main.home') }}">
-                    <i class="uil uil-estate"></i>
-                    <span class="link-name">Home</span>
+                <li><a href="{{ url_for('main.student_dashboard' if user and user.role == 'student' else 'main.admin_dashboard' if user and user.role == 'admin' else 'main.hiring_manager_dashboard' if user and user.role == 'hiring_manager' else 'main.dashboard') }}">
+                    <i class="uil uil-estate" data-lucide="house"></i>
+                    <span class="link-name">Dashboard</span>
                 </a></li>
                 {% if user and user.role == 'student' %}
                 <li><a href="{{ url_for('main.student_jobs') }}">
-                    <i class="uil uil-briefcase"></i>
+                    <i class="uil uil-briefcase" data-lucide="briefcase"></i>
                     <span class="link-name">Browse Jobs</span>
                 </a></li>
                 <li><a href="{{ url_for('main.student_applications') }}">
-                    <i class="uil uil-list-ul"></i>
+                    <i class="uil uil-list-ul" data-lucide="list-checks"></i>
                     <span class="link-name">My Applications</span>
                 </a></li>
                 <li><a href="{{ url_for('main.student_profile') }}">
-                    <i class="uil uil-user"></i>
+                    <i class="uil uil-user" data-lucide="user-round"></i>
                     <span class="link-name">My Profile</span>
                 </a></li>
                 <li><a href="{{ url_for('main.student_interviews') }}">
-                    <i class="uil uil-comment-alt-lines"></i>
+                    <i class="uil uil-comment-alt-lines" data-lucide="message-circle"></i>
                     <span class="link-name">My AI Interviews</span>
                 </a></li>
                 <li><a href="{{ url_for('main.student_feedback') }}">
-                    <i class="uil uil-comment-question"></i>
+                    <i class="uil uil-comment-question" data-lucide="messages-square"></i>
                     <span class="link-name">Feedback &amp; Support</span>
                 </a></li>
                 {% elif user and user.role == 'admin' %}
                 <li><a href="{{ url_for('main.admin_dashboard') }}">
-                    <i class="uil uil-dashboard"></i>
+                    <i class="uil uil-dashboard" data-lucide="layout-dashboard"></i>
                     <span class="link-name">Admin Dashboard</span>
                 </a></li>
                 <li><a href="{{ url_for('main.admin_dashboard', section='users') }}">
-                    <i class="uil uil-users-alt"></i>
+                    <i class="uil uil-users-alt" data-lucide="users-round"></i>
                     <span class="link-name">Users</span>
                 </a></li>
                 <li><a href="{{ url_for('main.admin_dashboard', section='jobs') }}">
-                    <i class="uil uil-briefcase"></i>
+                    <i class="uil uil-briefcase" data-lucide="briefcase"></i>
                     <span class="link-name">Jobs</span>
                 </a></li>
                 <li><a href="{{ url_for('main.admin_dashboard', section='interviews') }}">
-                    <i class="uil uil-calendar-alt"></i>
+                    <i class="uil uil-calendar-alt" data-lucide="calendar-days"></i>
                     <span class="link-name">Interviews</span>
                 </a></li>
                 <li><a href="{{ url_for('main.staff_feedback') }}">
-                    <i class="uil uil-comment-question"></i>
+                    <i class="uil uil-comment-question" data-lucide="messages-square"></i>
                     <span class="link-name">Student Feedback</span>
                 </a></li>
                 {% elif user and user.role == 'hiring_manager' %}
                 <li><a href="{{ url_for('main.hiring_manager_dashboard') }}">
-                    <i class="uil uil-dashboard"></i>
+                    <i class="uil uil-dashboard" data-lucide="layout-dashboard"></i>
                     <span class="link-name">Hiring Manager Dashboard</span>
                 </a></li>
                 {% else %}
                 <li><a href="{{ url_for('main.recruiter_applications') }}">
-                    <i class="uil uil-list-ul"></i>
+                    <i class="uil uil-list-ul" data-lucide="list-checks"></i>
                     <span class="link-name">Job Applications</span>
                 </a></li>
                 <li><a href="{{ url_for('main.my_jobs') }}">
-                    <i class="uil uil-briefcase"></i>
+                    <i class="uil uil-briefcase" data-lucide="briefcase"></i>
                     <span class="link-name">My Jobs</span>
                 </a></li>
                 <li><a href="{{ url_for('main.resume_screening') }}">
-                    <i class="uil uil-robot"></i>
+                    <i class="uil uil-robot" data-lucide="bot"></i>
                     <span class="link-name">AI Screening</span>
                 </a></li>
                 <li><a href="{{ url_for('main.recruiter_interviews') }}">
-                    <i class="uil uil-robot"></i>
+                    <i class="uil uil-robot" data-lucide="bot"></i>
                     <span class="link-name">AI Interview Screening</span>
                 </a></li>
                 <li><a href="{{ url_for('main.staff_feedback') }}">
-                    <i class="uil uil-comment-question"></i>
+                    <i class="uil uil-comment-question" data-lucide="messages-square"></i>
                     <span class="link-name">Student Feedback</span>
                 </a></li>
                 <li><a href="{{ url_for('main.recruiter_interview_schedule') }}">
-                    <i class="uil uil-schedule"></i>
+                    <i class="uil uil-schedule" data-lucide="calendar-clock"></i>
                     <span class="link-name">Interview Schedule</span>
                 </a></li>
                 <li><a href="{{ url_for('main.settings') }}">
-                    <i class="uil uil-setting"></i>
+                    <i class="uil uil-setting" data-lucide="settings"></i>
                     <span class="link-name">Settings</span>
                 </a></li>
                 {% endif %}
@@ -104,12 +109,12 @@
             </ul>
             <ul class="logout-mode">
                 <li><a href="{{ url_for('main.logout') }}">
-                    <i class="uil uil-signout"></i>
+                    <i class="uil uil-signout" data-lucide="log-out"></i>
                     <span class="link-name">Logout</span>
                 </a></li>
                 <li class="mode">
                     <a href="#">
-                        <i class="uil uil-moon"></i>
+                        <i class="uil uil-moon" data-lucide="moon"></i>
                         <span class="link-name">Dark Mode</span>
                     </a>
                     <div class="mode-toggle">
@@ -121,18 +126,28 @@
     </nav>
     <section class="dashboard">
         <div class="top">
-            <button class="sidebar-toggle icon-button" type="button" aria-label="Open navigation" aria-controls="primary-navigation"><i class="uil uil-bars"></i></button>
-            <div class="topbar-title">{% block topbar_title %}Workspace{% endblock %}</div>
+            <button class="sidebar-toggle icon-button" type="button" aria-label="Open navigation" aria-controls="primary-navigation"><i class="uil uil-bars" data-lucide="menu"></i></button>
+            <div class="topbar-heading">
+                <div class="topbar-title">{% block topbar_title %}Workspace{% endblock %}</div>
+                <div class="topbar-breadcrumb"><span>Workspace</span><i class="uil uil-angle-right" data-lucide="chevron-right"></i><strong>{% block breadcrumb %}Overview{% endblock %}</strong></div>
+            </div>
             <div class="topbar-actions">
-                <label class="topbar-search"><i class="uil uil-search"></i><input type="search" placeholder="Search" aria-label="Search"></label>
-                <button class="notification-button icon-button" type="button" aria-label="Notifications"><i class="uil uil-bell"></i><span></span></button>
-                <a class="profile-menu" href="{{ url_for('main.student_profile' if user and user.role == 'student' else 'main.settings') }}" aria-label="Open profile settings">
-                    {% if user and user.profile_photo %}<img src="{{ url_for('static', filename='uploads/photos/' + user.profile_photo) }}" alt="" onerror="this.hidden=true; this.nextElementSibling.hidden=false;"><span class="avatar-fallback" hidden>{{ user.first_name[:1] }}{{ user.last_name[:1] }}</span>{% else %}<span class="avatar-fallback">{{ user.first_name[:1] }}{{ user.last_name[:1] }}</span>{% endif %}
-                    <span class="profile-copy"><strong>{{ user.first_name }} {{ user.last_name }}</strong><small>{{ user.role|capitalize }}</small></span><i class="uil uil-angle-down profile-chevron"></i>
-                </a>
+                <label class="topbar-search"><i class="uil uil-search" data-lucide="search"></i><input type="search" placeholder="Find a page..." aria-label="Filter navigation links" data-nav-search></label>
+                <a class="notification-button icon-button" href="{{ url_for('main.student_interviews' if user and user.role == 'student' else 'main.staff_feedback' if user and user.role == 'admin' else 'main.hiring_manager_dashboard' if user and user.role == 'hiring_manager' else 'main.recruiter_interviews') }}" aria-label="Open updates"><i class="uil uil-bell" data-lucide="bell"></i></a>
+                <details class="profile-dropdown">
+                    <summary class="profile-menu" aria-label="Open profile menu">
+                        {% if user and user.profile_photo %}<img src="{{ url_for('static', filename='uploads/photos/' + user.profile_photo) }}" alt="" onerror="this.hidden=true; this.nextElementSibling.hidden=false;"><span class="avatar-fallback" hidden>{{ user.first_name[:1] }}{{ user.last_name[:1] }}</span>{% else %}<span class="avatar-fallback">{{ user.first_name[:1] }}{{ user.last_name[:1] }}</span>{% endif %}
+                        <span class="profile-copy"><strong>{{ user.first_name }} {{ user.last_name }}</strong><small>{{ user.role|replace('_', ' ')|title }}</small></span><i class="uil uil-angle-down profile-chevron" data-lucide="chevron-down"></i>
+                    </summary>
+                    <div class="profile-dropdown-menu">
+                        <a href="{{ url_for('main.student_profile' if user and user.role == 'student' else 'main.settings') }}"><i class="uil uil-user" data-lucide="user-round"></i> Account settings</a>
+                        <a href="{{ url_for('main.logout') }}"><i class="uil uil-signout" data-lucide="log-out"></i> Sign out</a>
+                    </div>
+                </details>
             </div>
         </div>
         <div class="dash-content">
+            <div class="navigation-search-status" aria-live="polite"></div>
             {% block content %}{% endblock %}
         </div>
     </section>

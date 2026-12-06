@@ -72,6 +72,25 @@
         </div>
         {% endif %}
     </div>
+
+    <div class="settings-section">
+        <h2>Security</h2>
+        <form action="{{ url_for('main.settings') }}" method="post">
+            <div class="form-group">
+                <label for="current_password">Current password</label>
+                <input type="password" id="current_password" name="current_password" minlength="8" required>
+            </div>
+            <div class="form-group">
+                <label for="new_password">New password</label>
+                <input type="password" id="new_password" name="new_password" minlength="8" required>
+            </div>
+            <div class="form-group">
+                <label for="confirm_password">Confirm new password</label>
+                <input type="password" id="confirm_password" name="confirm_password" minlength="8" required>
+            </div>
+            <button type="submit" name="change_password">Change password</button>
+        </form>
+    </div>
 </div>
 
 <style>

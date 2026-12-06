@@ -17,9 +17,10 @@ import time
 import json
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
+from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 
 from . import db, applications_collection
-from .models import User, Job, Application, Interview, InterviewFeedback, InterviewQuestionSet, FeedbackTicket, FeedbackResponse, FeedbackSettings
+from .models import User, Job, Application, Interview, InterviewFeedback, InterviewQuestionSet, FeedbackTicket, FeedbackResponse, FeedbackSettings, SavedJob
 from .utils import allowed_file, evaluate_cv, extract_score, generate_interview_questions, generate_interview_followup, evaluate_interview_transcript, analyze_feedback_sentiment, generate_feedback, convert_keys_to_strings, extract_resume_text, rank_resume_comparison, evaluate_interview_response
 
 main = Blueprint('main', __name__)
@@ -477,7 +478,7 @@ def _parse_interview_payload(payload, existing=None):
 def load_user():
     user_id = session.get('user_id')
     if user_id:
-        g.user = User.query.get(user_id)
+        g.user = db.session.get(User, user_id)
     else:
         g.user = None
 
@@ -536,17 +537,28 @@ def auth():
         action = request.form.get('action')
         
         if action == 'signup':
-            first_name = request.form['first_name']
-            last_name = request.form['last_name']
+            first_name = request.form.get('first_name', '').strip()
+            last_name = request.form.get('last_name', '').strip()
             role = request.form.get('role', 'recruiter').strip().lower() or 'recruiter'
             if role not in {'student', 'recruiter', 'hiring_manager'}:
-                role = 'recruiter'
+                flash('Administrators must be provisioned by an existing administrator.', 'danger')
+                return redirect(url_for('main.auth'))
             company_name = request.form.get('company_name', '').strip() or ('Student' if role == 'student' else 'Recruiter')
-            email = request.form['email']
-            phone_number = request.form['phone_number']
-            birthday = request.form['birthday']
-            password = request.form['password']
-            confirm_password = request.form['confirm_password']
+            email = request.form.get('email', '').strip().lower()
+            phone_number = request.form.get('phone_number', '').strip()
+            birthday = request.form.get('birthday', '').strip()
+            password = request.form.get('password', '')
+            confirm_password = request.form.get('confirm_password', '')
+
+            if not all((first_name, last_name, email, phone_number, birthday, password)):
+                flash('Complete all required account fields.', 'danger')
+                return redirect(url_for('main.auth'))
+            if len(password) < 8:
+                flash('Password must be at least 8 characters.', 'danger')
+                return redirect(url_for('main.auth'))
+            if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
+                flash('Enter a valid email address.', 'danger')
+                return redirect(url_for('main.auth'))
 
             # Validate password match
             if password != confirm_password:
@@ -576,8 +588,8 @@ def auth():
             return redirect(url_for('main.auth'))
 
         elif action == 'signin':
-            email = request.form['email']
-            password = request.form['password']
+            email = request.form.get('email', '').strip().lower()
+            password = request.form.get('password', '')
 
             user = User.query.filter_by(email=email).first()
             if user and not user.is_active:
@@ -592,11 +604,12 @@ def auth():
             if user and password_matches:
                 session['user_id'] = user.id
                 flash('Signin successful!', 'success')
-                if getattr(user, 'role', 'recruiter') == 'student':
+                role = getattr(user, 'role', 'recruiter')
+                if role == 'student':
                     return redirect(url_for('main.student_dashboard'))
-                if getattr(user, 'role', 'recruiter') == 'admin':
+                if role == 'admin':
                     return redirect(url_for('main.admin_dashboard'))
-                if getattr(user, 'role', 'recruiter') == 'hiring_manager':
+                if role == 'hiring_manager':
                     return redirect(url_for('main.hiring_manager_dashboard'))
                 return redirect(url_for('main.dashboard'))
             else:
@@ -610,6 +623,61 @@ def logout():
     session.clear()
     flash('You have been logged out.', 'success')
     return redirect(url_for('main.auth'))
+
+
+def _password_reset_serializer():
+    return URLSafeTimedSerializer(current_app.config['SECRET_KEY'], salt='smartrecruit-password-reset')
+
+
+@main.route('/forgot-password', methods=['GET', 'POST'])
+def forgot_password():
+    if request.method == 'POST':
+        email = request.form.get('email', '').strip().lower()
+        user = User.query.filter_by(email=email).first() if email else None
+        if user and user.is_active and current_app.config.get('MAIL_SERVER'):
+            token = _password_reset_serializer().dumps({'user_id': user.id})
+            reset_url = url_for('main.reset_password', token=token, _external=True)
+            sent = _send_feedback_email(
+                user.email,
+                'Reset your SmartRecruit password',
+                f'Use this secure link to reset your password:\n\n{reset_url}\n\nThe link expires in one hour.',
+            )
+            if not sent:
+                flash('Password reset email could not be delivered right now.', 'danger')
+            else:
+                flash('If an account matches that email, password reset instructions have been sent.', 'success')
+        else:
+            flash('If an account matches that email, password reset instructions have been sent.', 'success')
+        return redirect(url_for('main.forgot_password'))
+    return render_template('forgot_password.html')
+
+
+@main.route('/reset-password/<token>', methods=['GET', 'POST'])
+def reset_password(token):
+    try:
+        payload = _password_reset_serializer().loads(token, max_age=3600)
+        user = db.session.get(User, int(payload.get('user_id', 0)))
+    except (BadSignature, SignatureExpired, TypeError, ValueError):
+        flash('This password reset link is invalid or has expired.', 'danger')
+        return redirect(url_for('main.forgot_password'))
+    if user is None or not user.is_active:
+        flash('This password reset link is invalid.', 'danger')
+        return redirect(url_for('main.forgot_password'))
+    if request.method == 'POST':
+        password = request.form.get('password', '')
+        confirm_password = request.form.get('confirm_password', '')
+        if len(password) < 8:
+            flash('Password must be at least 8 characters.', 'danger')
+            return redirect(url_for('main.reset_password', token=token))
+        if password != confirm_password:
+            flash('Passwords do not match.', 'danger')
+            return redirect(url_for('main.reset_password', token=token))
+        user.password = generate_password_hash(password)
+        db.session.commit()
+        session.clear()
+        flash('Your password was updated. Please sign in.', 'success')
+        return redirect(url_for('main.auth'))
+    return render_template('reset_password.html')
 
 @main.route('/recruiter')
 @role_required('recruiter')
@@ -641,6 +709,46 @@ def admin_dashboard():
         'screened': sum(1 for item in applications if item.ai_score and item.ai_score > 0),
         'interviews': sum(1 for item in interviews if item.status == 'Completed'),
     }
+    admin_stats = {
+        'total_users': User.query.count(),
+        'total_recruiters': User.query.filter_by(role='recruiter').count(),
+        'total_students': User.query.filter_by(role='student').count(),
+        'total_jobs': len(jobs),
+        'total_applications': len(applications),
+        'active_jobs': sum(1 for job in jobs if job.is_open),
+        'shortlisted': sum(1 for item in applications if item.status in {'Shortlisted', 'Next Round'}),
+        'hired': sum(1 for item in applications if item.status == 'Accepted'),
+    }
+    now = datetime.utcnow()
+    trend_months = []
+    for offset in range(5, -1, -1):
+        month_index = now.month - offset
+        year = now.year + (month_index - 1) // 12
+        month = (month_index - 1) % 12 + 1
+        trend_months.append((f'{year}-{month:02d}', datetime(year, month, 1).strftime('%b %Y')))
+
+    def monthly_counts(records, date_attribute):
+        counts_by_month = {key: 0 for key, _ in trend_months}
+        for record in records:
+            record_date = getattr(record, date_attribute, None)
+            if record_date:
+                month_key = record_date.strftime('%Y-%m')
+                if month_key in counts_by_month:
+                    counts_by_month[month_key] += 1
+        return [counts_by_month[key] for key, _ in trend_months]
+
+    admin_trends = {
+        'labels': [label for _, label in trend_months],
+        'registrations': monthly_counts(User.query.all(), 'created_at'),
+        'jobs': monthly_counts(jobs, 'date_posted'),
+        'applications': monthly_counts(applications, 'timestamp'),
+        'hires': monthly_counts([item for item in applications if item.status == 'Accepted'], 'timestamp'),
+    }
+    admin_rates = {
+        'screening': round(pipeline['screened'] / pipeline['applications'] * 100) if pipeline['applications'] else 0,
+        'interviews': round(pipeline['interviews'] / pipeline['applications'] * 100) if pipeline['applications'] else 0,
+        'hiring': round(admin_stats['hired'] / pipeline['applications'] * 100) if pipeline['applications'] else 0,
+    }
     return render_template('admin_dashboard.html', section=section, users=users, jobs=jobs, interviews=interviews,
                            recruiters=User.query.filter_by(role='recruiter', is_active=True).order_by(User.first_name).all(),
                            edit_user=User.query.get(edit_user_id) if edit_user_id else None,
@@ -648,7 +756,8 @@ def admin_dashboard():
                            total_recruiters=User.query.filter_by(role='recruiter').count(),
                            active_jobs=Job.query.filter_by(is_open=True).count(),
                            completed_today=completed_today, pending_access=pending_access,
-                           pipeline=pipeline, search=search, user_type=user_type)
+                           pipeline=pipeline, admin_stats=admin_stats, admin_trends=admin_trends,
+                           admin_rates=admin_rates, search=search, user_type=user_type)
 
 
 def _admin_user_or_404(user_id):
@@ -815,11 +924,16 @@ def admin_job_action(job_id):
 def student_dashboard():
     applications = Application.query.join(Job).filter(Application.user_id == g.user.id).order_by(Application.timestamp.desc()).all()
     jobs = Job.query.filter_by(is_open=True).order_by(Job.date_posted.desc()).limit(3).all()
+    scheduled_interviews = (Interview.query.join(Application)
+                            .filter(Application.user_id == g.user.id,
+                                    Interview.status.in_({'Scheduled', 'Rescheduled'}))
+                            .count())
     feedback_tickets = FeedbackTicket.query.filter_by(user_id=g.user.id).all()
     counts = {
+        'Total': len(applications),
         'Applied': sum(1 for item in applications if item.status == 'Applied'),
-        'Shortlisted': sum(1 for item in applications if item.status in {'Under Review', 'Pending', 'Shortlisted'}),
-        'Interview': sum(1 for item in applications if item.status in {'Interview', 'In Review'}),
+        'Shortlisted': sum(1 for item in applications if item.status in {'Shortlisted', 'Next Round'}),
+        'Interview': scheduled_interviews,
         'Rejected': sum(1 for item in applications if item.status == 'Rejected'),
     }
     feedback_counts = {
@@ -866,7 +980,40 @@ def student_jobs():
             return numbers and (salary_min is None or max(numbers) >= salary_min) and (salary_max is None or min(numbers) <= salary_max)
         jobs = [job for job in jobs if salary_matches(job)]
     applied_job_ids = {item.job_id for item in Application.query.filter_by(user_id=g.user.id).all()}
-    return render_template('student_jobs.html', jobs=jobs, filters=request.args, applied_job_ids=applied_job_ids, result_count=len(jobs))
+    saved_job_ids = {item.job_id for item in SavedJob.query.filter_by(user_id=g.user.id).all()}
+    profile_terms = set(re.findall(r'[a-zA-Z][a-zA-Z+#.-]{2,}', ((g.user.skills or '') + ' ' + (g.user.bio or '')).lower()))
+    match_scores = {}
+    for job in jobs:
+        job_terms = set(re.findall(r'[a-zA-Z][a-zA-Z+#.-]{2,}', job.description.lower()))
+        overlap = len(profile_terms & job_terms)
+        match_scores[job.id] = round(min(100, overlap / max(len(job_terms), 1) * 100)) if profile_terms else 0
+    return render_template(
+        'student_jobs.html',
+        jobs=jobs,
+        filters=request.args,
+        applied_job_ids=applied_job_ids,
+        saved_job_ids=saved_job_ids,
+        match_scores=match_scores,
+        result_count=len(jobs),
+    )
+
+
+@main.route('/student/jobs/<int:job_id>/save', methods=['POST'])
+@role_required('student')
+def toggle_saved_job(job_id):
+    job = db.session.get(Job, job_id)
+    if job is None:
+        abort(404)
+    saved = SavedJob.query.filter_by(user_id=g.user.id, job_id=job_id).first()
+    if saved:
+        db.session.delete(saved)
+        message = 'Job removed from saved opportunities.'
+    else:
+        db.session.add(SavedJob(user_id=g.user.id, job_id=job_id))
+        message = 'Job saved to your opportunities.'
+    db.session.commit()
+    flash(message, 'success')
+    return redirect(request.referrer or url_for('main.student_jobs'))
 
 @main.route('/student/job/<int:job_id>')
 @role_required('student')
@@ -1840,11 +1987,8 @@ def edit_job(job_id):
     return render_template('edit_job.html', job=job, hiring_managers=hiring_managers)
 
 @main.route('/delete_job/<int:job_id>', methods=['POST'])
+@role_required('recruiter')
 def delete_job(job_id):
-    if g.user is None:
-        flash('You need to sign in first.', 'danger')
-        return redirect(url_for('main.auth'))
-
     job = Job.query.get_or_404(job_id)
     if job.user_id != g.user.id:
         abort(403)
@@ -1865,13 +2009,29 @@ def settings():
         flash('You need to sign in first.', 'danger')
         return redirect(url_for('main.auth'))
 
-    user = User.query.get(session['user_id'])
+    user = db.session.get(User, session['user_id'])
     
     if user is None:
         flash('User not found.', 'danger')
         return redirect(url_for('main.auth'))
 
     if request.method == 'POST':
+        if 'change_password' in request.form:
+            current_password = request.form.get('current_password', '')
+            new_password = request.form.get('new_password', '')
+            confirm_password = request.form.get('confirm_password', '')
+            password_matches = check_password_hash(user.password, current_password) if user.password.startswith(('scrypt:', 'pbkdf2:')) else user.password == current_password
+            if not password_matches:
+                flash('The current password is incorrect.', 'danger')
+            elif len(new_password) < 8:
+                flash('New password must be at least 8 characters.', 'danger')
+            elif new_password != confirm_password:
+                flash('New passwords do not match.', 'danger')
+            else:
+                user.password = generate_password_hash(new_password)
+                db.session.commit()
+                flash('Password changed successfully.', 'success')
+            return redirect(url_for('main.settings'))
         # Handle General Settings Form Submission
         if 'save_changes' in request.form:
             # Fetching and validating form data
@@ -2183,8 +2343,26 @@ def reject_application(application_id):
 @main.route('/dashboard')
 @role_required('recruiter')
 def dashboard():
-    jobs = Job.query.filter_by(user_id=g.user.id).all()
-    return render_template('dashboard.html', jobs=jobs)
+    jobs = Job.query.filter_by(user_id=g.user.id).order_by(Job.date_posted.desc()).all()
+    applications = (Application.query.join(Job).filter(Job.user_id == g.user.id)
+                    .order_by(Application.timestamp.desc()).all())
+    interviews = (Interview.query.join(Application).join(Job).filter(Job.user_id == g.user.id)
+                  .order_by(Interview.scheduled_at.desc()).all())
+    recruiter_stats = {
+        'total_jobs': len(jobs),
+        'active_jobs': sum(1 for job in jobs if job.is_open),
+        'applications': len(applications),
+        'shortlisted': sum(1 for application in applications
+                           if application.status in {'Shortlisted', 'Next Round'}),
+        'interviews': sum(1 for interview in interviews
+                          if interview.status in {'Invited', 'Scheduled', 'Rescheduled', 'In Progress'}),
+        'hired': sum(1 for application in applications if application.status == 'Accepted'),
+        'rejected': sum(1 for application in applications if application.status == 'Rejected'),
+    }
+    upcoming_interviews = [interview for interview in interviews
+                           if interview.status in {'Invited', 'Scheduled', 'Rescheduled'}][:5]
+    return render_template('dashboard.html', jobs=jobs, recruiter_stats=recruiter_stats,
+                           recent_applications=applications[:6], upcoming_interviews=upcoming_interviews)
 
 @main.route('/hiring-manager/dashboard')
 @role_required('hiring_manager')
@@ -2948,19 +3126,14 @@ def interview_candidate_api(interview_id):
     return jsonify({'candidate': _interview_payload(interview)['candidate'], 'application': {'id': interview.application.id, 'status': interview.application.status, 'applied_at': interview.application.timestamp.isoformat(), 'message': interview.application.message}, 'job': {'title': interview.application.job.title, 'description': interview.application.job.description}, 'interviews': [_interview_payload(item) for item in interview.application.interviews]})
 
 @main.route('/resume-screening')
+@role_required('recruiter')
 def resume_screening():
-    if g.user is None:
-        flash('You need to sign in first.', 'danger')
-        return redirect(url_for('main.auth'))
-
     jobs = Job.query.filter_by(user_id=g.user.id).all()
     return render_template('resume_screening.html', jobs=jobs)
 
 @main.route('/resume-screening/analyze', methods=['POST'])
+@role_required('recruiter')
 def analyze_resume():
-    if g.user is None:
-        return jsonify({'error': 'Authentication required.'}), 401
-
     resume = request.files.get('resume')
     job_description = request.form.get('job_description', '').strip()
     if resume is None or not resume.filename:
@@ -3016,10 +3189,8 @@ def analyze_resume():
     })
 
 @main.route('/get_job_data/<int:job_id>')
+@role_required('recruiter')
 def get_job_data(job_id):
-    if g.user is None:
-        abort(403)
-
     job = Job.query.get_or_404(job_id)
     if job.user_id != g.user.id:
         abort(403)
