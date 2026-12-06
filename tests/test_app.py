@@ -1,6 +1,8 @@
 import os
 import tempfile
 import unittest
+from io import BytesIO
+from unittest.mock import patch
 
 
 database_fd, database_path = tempfile.mkstemp(suffix='.db')
@@ -11,6 +13,8 @@ os.environ['ENABLE_INTERVIEW_REMINDERS'] = 'false'
 
 from app import create_app, db
 from app.models import User, Job, SavedJob
+from app.storage import delete_upload, read_upload, save_upload
+from app.deployment_status import get_deployment_status
 from werkzeug.security import generate_password_hash
 
 
@@ -64,6 +68,16 @@ class ApplicationBaselineTests(unittest.TestCase):
                     password=generate_password_hash('password123'),
                     role='admin',
                 ),
+                User(
+                    first_name='Test',
+                    last_name='Manager',
+                    company_name='Example Co',
+                    email='manager@example.com',
+                    phone_number='1234567890',
+                    birthday='1985-01-01',
+                    password=generate_password_hash('password123'),
+                    role='hiring_manager',
+                ),
             ])
             db.session.commit()
 
@@ -71,6 +85,156 @@ class ApplicationBaselineTests(unittest.TestCase):
         response = self.app.test_client().get('/healthz')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()['status'], 'ok')
+        self.assertEqual(response.get_json()['checks']['database'], 'ok')
+        self.assertEqual(response.get_json()['checks']['object_storage'], 'ok')
+
+    def test_local_upload_storage_round_trip(self):
+        filename = 'deployment-storage-test.txt'
+        with self.app.app_context():
+            save_upload('cv', filename, b'resume text', 'text/plain')
+            self.assertEqual(read_upload('cv', filename), b'resume text')
+            delete_upload('cv', filename)
+            self.assertIsNone(read_upload('cv', filename))
+
+    def test_s3_upload_storage_uses_bucket_and_private_object_keys(self):
+        filename = 'resume.txt'
+        with self.app.app_context():
+            self.app.config.update(
+                STORAGE_BACKEND='s3',
+                S3_ENDPOINT_URL='https://account.r2.cloudflarestorage.com',
+                S3_BUCKET='candidate-files',
+                S3_ACCESS_KEY_ID='test-access',
+                S3_SECRET_ACCESS_KEY='test-secret',
+            )
+            with patch('boto3.client') as client_factory:
+                client = client_factory.return_value
+                client.get_object.return_value = {'Body': BytesIO(b'private resume')}
+                save_upload('cv', filename, b'private resume', 'text/plain')
+                self.assertEqual(read_upload('cv', filename), b'private resume')
+                client.put_object.assert_called_once()
+                self.assertEqual(client.put_object.call_args.kwargs['Bucket'], 'candidate-files')
+                self.assertEqual(client.put_object.call_args.kwargs['Key'], 'cv/resume.txt')
+                self.assertEqual(client.put_object.call_args.kwargs['Body'], b'private resume')
+                self.assertEqual(client_factory.call_args.kwargs['aws_secret_access_key'], 'test-secret')
+            self.app.extensions.pop('upload_s3_client', None)
+            self.app.config['STORAGE_BACKEND'] = 'local'
+
+    def test_profile_uploads_use_storage_and_resume_access_is_owner_only(self):
+        client = self.app.test_client()
+        client.post('/sign', data={
+            'action': 'signin',
+            'email': 'student@example.com',
+            'password': 'password123',
+        })
+        response = client.post('/student/profile', data={
+            'resume': (BytesIO(b'candidate resume text'), 'resume.txt'),
+            'profile_photo': (BytesIO(b'fake image bytes'), 'profile.png'),
+        }, content_type='multipart/form-data')
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            student = User.query.filter_by(email='student@example.com').first()
+            cv_filename = student.cv_file
+            photo_filename = student.profile_photo
+            self.assertEqual(read_upload('cv', cv_filename), b'candidate resume text')
+            self.assertEqual(read_upload('photos', photo_filename), b'fake image bytes')
+        self.assertEqual(client.get('/account/resume').data, b'candidate resume text')
+        self.assertEqual(client.get(f'/media/photos/{photo_filename}').data, b'fake image bytes')
+        client.get('/logout')
+        self.assertEqual(client.get(f'/media/photos/{photo_filename}').status_code, 404)
+        with self.app.app_context():
+            delete_upload('cv', cv_filename)
+            delete_upload('photos', photo_filename)
+
+    def test_role_dashboards_render(self):
+        for email, path in (
+            ('admin@example.com', '/admin'),
+            ('recruiter@example.com', '/dashboard'),
+            ('manager@example.com', '/hiring-manager/dashboard'),
+            ('student@example.com', '/student'),
+        ):
+            client = self.app.test_client()
+            client.post('/sign', data={
+                'action': 'signin',
+                'email': email,
+                'password': 'password123',
+            })
+            response = client.get(path)
+            self.assertEqual(response.status_code, 200, f'{email} dashboard failed')
+
+    def test_production_refuses_ephemeral_storage_and_sqlite(self):
+        with patch.dict(os.environ, {'APP_ENV': 'production', 'SECRET_KEY': 'test-secret'}):
+            with self.assertRaisesRegex(RuntimeError, 'persistent PostgreSQL'):
+                create_app()
+
+    def test_admin_deployment_page_shows_status_without_fake_success(self):
+        client = self.app.test_client()
+        client.post('/sign', data={
+            'action': 'signin',
+            'email': 'admin@example.com',
+            'password': 'password123',
+        })
+        with patch('app.deployment_status._github_workflow_runs', return_value=([], None)):
+            response = client.get('/admin?section=deployment')
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'Application status', response.data)
+        self.assertIn(b'Open Render Dashboard', response.data)
+        self.assertNotIn(b'Deployment successful', response.data)
+
+    def test_render_deployment_status_reports_unconfigured_not_success(self):
+        with self.app.app_context(), patch(
+            'app.deployment_status._github_workflow_runs',
+            return_value=([], None),
+        ):
+            status = get_deployment_status()
+        self.assertEqual(status['application_status'], 'unknown')
+        self.assertIsNone(status['public_url'])
+        self.assertIsNone(status['latest_deployment'])
+        self.assertIsNotNone(status['render_error'])
+
+    def test_render_deployment_status_reports_failed_build_and_last_success(self):
+        responses = [
+            {'status': 'live'},
+            [
+                {'deploy': {
+                    'id': 'dpl-failed',
+                    'status': 'build_failed',
+                    'createdAt': '2026-12-01T10:00:00Z',
+                    'commit': {'id': 'bad123', 'message': 'Broken build'},
+                }},
+                {'deploy': {
+                    'id': 'dpl-live',
+                    'status': 'live',
+                    'createdAt': '2026-11-30T10:00:00Z',
+                    'commit': {'id': 'good123', 'message': 'Last healthy deploy'},
+                }},
+            ],
+            {'workflow_runs': [{
+                'name': 'deployment-check',
+                'status': 'completed',
+                'conclusion': 'failure',
+                'created_at': '2026-12-01T10:00:00Z',
+                'html_url': 'https://github.com/Lakshmikant992/SmartRecruit_LLM/actions/runs/1',
+            }]},
+        ]
+        with self.app.app_context():
+            old_config = {
+                key: self.app.config.get(key)
+                for key in ('RENDER_SERVICE_ID', 'RENDER_API_KEY', 'PUBLIC_BASE_URL')
+            }
+            self.app.config.update(
+                RENDER_SERVICE_ID='srv-test',
+                RENDER_API_KEY='server-only-test-key',
+                PUBLIC_BASE_URL='https://smartrecruit.onrender.com',
+            )
+            try:
+                with patch('app.deployment_status._request_json', side_effect=responses):
+                    status = get_deployment_status()
+            finally:
+                self.app.config.update(old_config)
+        self.assertEqual(status['latest_deployment']['status'], 'build_failed')
+        self.assertEqual(status['last_successful_deployment']['id'], 'dpl-live')
+        self.assertIsNotNone(status['failure_notification'])
+        self.assertNotIn('server-only-test-key', repr(status))
 
     def test_public_signup_rejects_admin_role(self):
         client = self.app.test_client()

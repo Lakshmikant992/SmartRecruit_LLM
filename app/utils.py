@@ -58,12 +58,16 @@ def allowed_file(filename, allowed_extensions):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in allowed_extensions
 
 
-def extract_resume_text(file_path):
+def extract_resume_text(file_path, filename=None):
     """Extract plain text from PDF, TXT, or DOCX files for screening."""
-    ext = os.path.splitext(file_path)[1].lower()
+    is_path = isinstance(file_path, (str, os.PathLike))
+    source_name = os.fspath(file_path) if is_path else filename or ''
+    ext = os.path.splitext(source_name)[1].lower()
     if ext == '.txt':
-        with open(file_path, 'r', encoding='utf-8', errors='ignore') as handle:
-            return handle.read()
+        if is_path:
+            with open(file_path, 'r', encoding='utf-8', errors='ignore') as handle:
+                return handle.read()
+        return file_path.read().decode('utf-8', errors='ignore')
 
     if ext == '.pdf':
         with pdfplumber.open(file_path) as pdf:

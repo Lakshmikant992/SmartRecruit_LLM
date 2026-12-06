@@ -3,29 +3,48 @@ services:
     name: ruc-rut
     runtime: python
     plan: free
+    branch: main
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn --bind 0.0.0.0:$PORT --workers 1 --threads 2 --timeout 120 run:app
     healthCheckPath: /healthz
-    autoDeploy: true
+    autoDeployTrigger: checksPass
     envVars:
       - key: APP_ENV
         value: production
       - key: SECRET_KEY
-        sync: false
+        generateValue: true
       - key: DATABASE_URL
         sync: false
       - key: MONGO_URI
         sync: false
       - key: MONGO_DB_NAME
         value: applications
+      - key: STORAGE_BACKEND
+        value: s3
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: S3_REGION
+        value: auto
+      - key: RENDER_API_KEY
+        sync: false
+      - key: GITHUB_REPOSITORY
+        value: Lakshmikant992/SmartRecruit_LLM
       - key: API_TOKEN
         sync: false
+      - key: API_URL
+        value: https://api-inference.huggingface.co/models/meta-llama/Meta-Llama-3-8B-Instruct
       - key: ENABLE_LOCAL_EMBEDDINGS
         value: "false"
       - key: CORS_ORIGINS
         value: ""
       - key: SESSION_TYPE
-        value: filesystem
+        value: secure_cookie
       - key: MAX_CONTENT_LENGTH
         value: "16777216"
       - key: MAIL_SERVER
@@ -42,3 +61,5 @@ services:
         sync: false
       - key: ENABLE_INTERVIEW_REMINDERS
         value: "true"
+      - key: FEEDBACK_AI_SENTIMENT_ENABLED
+        value: "false"

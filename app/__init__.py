@@ -12,7 +12,9 @@ from flask_cors import CORS
 from pymongo import MongoClient
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
+from werkzeug.middleware.proxy_fix import ProxyFix
 from .config import Config
+from .storage import check_object_storage, object_storage_configured
 
 db = SQLAlchemy()
 migrate = Migrate()
@@ -77,6 +79,9 @@ def _get_mongo_collection(mongo_uri, database_name):
         mongodb = mongo_client[database_name]
         return mongodb['applications']
     except Exception:
+        import logging
+
+        logging.getLogger(__name__).exception('MongoDB connection check failed.')
         return None
 
 
@@ -209,6 +214,8 @@ def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
     app.secret_key = app.config['SECRET_KEY']
+    if app.config['APP_ENV'] == 'production':
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
     app.config['FEEDBACK_UPLOAD_FOLDER'] = os.path.abspath(
         os.path.join(app.instance_path, app.config['FEEDBACK_UPLOAD_FOLDER'])
     )
@@ -216,6 +223,16 @@ def create_app():
 
     if os.environ.get('APP_ENV', 'development').lower() == 'production' and not os.environ.get('SECRET_KEY'):
         raise RuntimeError('SECRET_KEY must be configured when APP_ENV=production')
+    if os.environ.get('APP_ENV', 'development').lower() == 'production':
+        missing = []
+        if not os.environ.get('DATABASE_URL') or app.config['SQLALCHEMY_DATABASE_URI'].startswith('sqlite:'):
+            missing.append('DATABASE_URL must point to a persistent PostgreSQL database')
+        if not app.config['MONGO_URI']:
+            missing.append('MONGO_URI must be configured')
+        if app.config['STORAGE_BACKEND'] != 's3' or not object_storage_configured():
+            missing.append('STORAGE_BACKEND=s3 and S3 object storage credentials must be configured')
+        if missing:
+            raise RuntimeError('Production configuration is incomplete: ' + '; '.join(missing))
 
     if app.config['CORS_ORIGINS']:
         CORS(app, origins=app.config['CORS_ORIGINS'], supports_credentials=True)
@@ -234,9 +251,11 @@ def create_app():
         from . import models
         db.create_all()
         ensure_db_schema()
-        from .utils import create_upload_folders
-        create_upload_folders(app)
-        os.makedirs(app.config['FEEDBACK_UPLOAD_FOLDER'], exist_ok=True)
+        if app.config['STORAGE_BACKEND'] == 'local':
+            from .utils import create_upload_folders
+
+            create_upload_folders(app)
+            os.makedirs(app.config['FEEDBACK_UPLOAD_FOLDER'], exist_ok=True)
         from .routes import main as main_blueprint
         app.register_blueprint(main_blueprint)
 

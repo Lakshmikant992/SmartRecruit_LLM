@@ -136,7 +136,7 @@
                 <a class="notification-button icon-button" href="{{ url_for('main.student_interviews' if user and user.role == 'student' else 'main.staff_feedback' if user and user.role == 'admin' else 'main.hiring_manager_dashboard' if user and user.role == 'hiring_manager' else 'main.recruiter_interviews') }}" aria-label="Open updates"><i class="uil uil-bell" data-lucide="bell"></i></a>
                 <details class="profile-dropdown">
                     <summary class="profile-menu" aria-label="Open profile menu">
-                        {% if user and user.profile_photo %}<img src="{{ url_for('static', filename='uploads/photos/' + user.profile_photo) }}" alt="" onerror="this.hidden=true; this.nextElementSibling.hidden=false;"><span class="avatar-fallback" hidden>{{ user.first_name[:1] }}{{ user.last_name[:1] }}</span>{% else %}<span class="avatar-fallback">{{ user.first_name[:1] }}{{ user.last_name[:1] }}</span>{% endif %}
+                        {% if user and user.profile_photo %}<img src="{{ upload_url('photos', user.profile_photo) }}" alt="" onerror="this.hidden=true; this.nextElementSibling.hidden=false;"><span class="avatar-fallback" hidden>{{ user.first_name[:1] }}{{ user.last_name[:1] }}</span>{% else %}<span class="avatar-fallback">{{ user.first_name[:1] }}{{ user.last_name[:1] }}</span>{% endif %}
                         <span class="profile-copy"><strong>{{ user.first_name }} {{ user.last_name }}</strong><small>{{ user.role|replace('_', ' ')|title }}</small></span><i class="uil uil-angle-down profile-chevron" data-lucide="chevron-down"></i>
                     </summary>
                     <div class="profile-dropdown-menu">

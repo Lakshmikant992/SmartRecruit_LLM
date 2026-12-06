@@ -1,4 +1,4 @@
-from flask import Blueprint, render_template, redirect, url_for, flash, request, session, g, current_app, abort, jsonify, send_file, send_from_directory
+from flask import Blueprint, render_template, redirect, url_for, flash, request, session, g, current_app, abort, jsonify, send_file
 from markdown import markdown
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
@@ -15,6 +15,7 @@ import pdfplumber  # type: ignore
 import logging
 import time
 import json
+import mimetypes
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
@@ -22,6 +23,7 @@ from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from . import db, applications_collection
 from .models import User, Job, Application, Interview, InterviewFeedback, InterviewQuestionSet, FeedbackTicket, FeedbackResponse, FeedbackSettings, SavedJob
 from .utils import allowed_file, evaluate_cv, extract_score, generate_interview_questions, generate_interview_followup, evaluate_interview_transcript, analyze_feedback_sentiment, generate_feedback, convert_keys_to_strings, extract_resume_text, rank_resume_comparison, evaluate_interview_response
+from .storage import check_object_storage, delete_upload, read_upload, save_upload, uploaded_bytes_response, uploaded_media_url
 
 main = Blueprint('main', __name__)
 
@@ -93,6 +95,11 @@ def time_ago(value):
         return 'Recently'
     days = max(0, (datetime.utcnow() - value).days)
     return 'Today' if days == 0 else f'{days} day{"s" if days != 1 else ""} ago'
+
+
+@main.app_context_processor
+def upload_template_helpers():
+    return {'upload_url': uploaded_media_url}
 
 
 def _status_history(application):
@@ -454,7 +461,7 @@ def _feedback_attachment_path(ticket):
     filename = os.path.basename(ticket.attachment_name)
     if filename != ticket.attachment_name or not re.fullmatch(r'[a-f0-9]{32}\.[a-z0-9]{1,8}', filename):
         abort(404)
-    return os.path.join(current_app.config['FEEDBACK_UPLOAD_FOLDER'], filename)
+    return filename
 
 
 def _parse_interview_payload(payload, existing=None):
@@ -509,14 +516,59 @@ def role_required(*allowed_roles):
 
 @main.route('/healthz')
 def healthz():
+    checks = {'database': 'ok', 'mongodb': 'not_configured', 'object_storage': 'ok'}
+    healthy = True
     try:
         db.session.execute(text('SELECT 1'))
-        if current_app.config.get('MONGO_URI') and applications_collection is None:
-            return jsonify({'status': 'degraded', 'reason': 'mongodb unavailable'}), 503
-        return jsonify({'status': 'ok'}), 200
     except Exception:
-        logging.exception('Health check database query failed')
-        return jsonify({'status': 'degraded'}), 503
+        current_app.logger.exception('Health check database query failed.')
+        checks['database'] = 'unavailable'
+        healthy = False
+
+    if current_app.config.get('MONGO_URI'):
+        if applications_collection is None:
+            checks['mongodb'] = 'unavailable'
+            healthy = False
+        else:
+            try:
+                applications_collection.database.command('ping')
+                checks['mongodb'] = 'ok'
+            except Exception:
+                current_app.logger.exception('Health check MongoDB query failed.')
+                checks['mongodb'] = 'unavailable'
+                healthy = False
+    elif os.environ.get('APP_ENV', 'development').lower() == 'production':
+        checks['mongodb'] = 'not_configured'
+        healthy = False
+
+    if not check_object_storage():
+        checks['object_storage'] = 'unavailable'
+        healthy = False
+    return jsonify({'status': 'ok' if healthy else 'degraded', 'checks': checks}), 200 if healthy else 503
+
+
+@main.route('/media/photos/<path:filename>')
+def uploaded_profile_photo(filename):
+    if g.user is None:
+        abort(404)
+    if os.path.basename(filename) != filename:
+        abort(404)
+    photo = read_upload('photos', filename)
+    if photo is None:
+        abort(404)
+    mimetype = mimetypes.guess_type(filename)[0] or 'application/octet-stream'
+    return uploaded_bytes_response(photo, filename, mimetype)
+
+
+@main.route('/account/resume')
+def account_resume():
+    if g.user is None or not g.user.cv_file:
+        abort(404)
+    resume = read_upload('cv', g.user.cv_file)
+    if resume is None:
+        abort(404)
+    mimetype = mimetypes.guess_type(g.user.cv_file)[0] or 'application/octet-stream'
+    return uploaded_bytes_response(resume, g.user.cv_file, mimetype)
 
 
 @main.route('/')
@@ -749,6 +801,11 @@ def admin_dashboard():
         'interviews': round(pipeline['interviews'] / pipeline['applications'] * 100) if pipeline['applications'] else 0,
         'hiring': round(admin_stats['hired'] / pipeline['applications'] * 100) if pipeline['applications'] else 0,
     }
+    deployment_status = None
+    if section == 'deployment':
+        from .deployment_status import get_deployment_status
+
+        deployment_status = get_deployment_status()
     return render_template('admin_dashboard.html', section=section, users=users, jobs=jobs, interviews=interviews,
                            recruiters=User.query.filter_by(role='recruiter', is_active=True).order_by(User.first_name).all(),
                            edit_user=User.query.get(edit_user_id) if edit_user_id else None,
@@ -757,7 +814,8 @@ def admin_dashboard():
                            active_jobs=Job.query.filter_by(is_open=True).count(),
                            completed_today=completed_today, pending_access=pending_access,
                            pipeline=pipeline, admin_stats=admin_stats, admin_trends=admin_trends,
-                           admin_rates=admin_rates, search=search, user_type=user_type)
+                           admin_rates=admin_rates, search=search, user_type=user_type,
+                           deployment_status=deployment_status)
 
 
 def _admin_user_or_404(user_id):
@@ -1035,22 +1093,23 @@ def student_apply(job_id):
                 flash('Please upload a PDF, DOC, DOCX, or TXT resume.', 'danger')
                 return redirect(url_for('main.student_apply', job_id=job.id))
             filename = secure_filename(resume_file.filename)
-            upload_dir = os.path.join(current_app.config['UPLOAD_FOLDER_CV'])
-            os.makedirs(upload_dir, exist_ok=True)
-            resume_path = os.path.join(upload_dir, f"student_{g.user.id}_{int(time.time())}_{filename}")
-            resume_file.save(resume_path)
-            resume_text = extract_resume_text(resume_path)
+            submitted_resume = f"student_{g.user.id}_{uuid.uuid4().hex}_{filename}"
+            save_upload('cv', submitted_resume, resume_file)
+            resume_content = read_upload('cv', submitted_resume)
+            if resume_content is None:
+                flash('The uploaded resume could not be read. Please try again.', 'danger')
+                return redirect(url_for('main.student_apply', job_id=job.id))
+            resume_text = extract_resume_text(BytesIO(resume_content), submitted_resume)
         else:
             if not g.user.cv_file:
                 flash('Please upload or select a resume before applying.', 'danger')
                 return redirect(url_for('main.student_apply', job_id=job.id))
-            resume_path = os.path.join(current_app.config['UPLOAD_FOLDER_CV'], g.user.cv_file)
-            if not os.path.isfile(resume_path):
+            resume_content = read_upload('cv', g.user.cv_file)
+            if resume_content is None:
                 flash('Saved resume not found. Please upload again.', 'danger')
                 return redirect(url_for('main.student_apply', job_id=job.id))
-            resume_text = extract_resume_text(resume_path)
-
-        submitted_resume = os.path.basename(resume_path)
+            submitted_resume = g.user.cv_file
+            resume_text = extract_resume_text(BytesIO(resume_content), submitted_resume)
 
         match, ai_score = evaluate_cv(resume_text, job.description)
         if not match:
@@ -1187,9 +1246,7 @@ def student_feedback():
                 flash('Attachments must be 5 MB or smaller.', 'danger')
                 return redirect(url_for('main.student_feedback'))
             attachment_name = f'{uuid.uuid4().hex}.{extension}'
-            attachment_path = os.path.join(current_app.config['FEEDBACK_UPLOAD_FOLDER'], attachment_name)
-            with open(attachment_path, 'wb') as attachment_file:
-                attachment_file.write(file_bytes)
+            save_upload('feedback', attachment_name, file_bytes, f'application/{extension}')
 
         ticket = FeedbackTicket(
             user_id=g.user.id,
@@ -1208,10 +1265,7 @@ def student_feedback():
         except SQLAlchemyError:
             db.session.rollback()
             if attachment_name:
-                try:
-                    os.remove(attachment_path)
-                except FileNotFoundError:
-                    pass
+                delete_upload('feedback', attachment_name)
             current_app.logger.exception('Could not save student feedback.')
             flash('We could not save your feedback right now. Please try again.', 'danger')
             return redirect(url_for('main.student_feedback'))
@@ -1287,12 +1341,15 @@ def feedback_attachment(feedback_id):
             abort(404)
     elif not _feedback_staff_can_access(ticket):
         abort(404)
-    path = _feedback_attachment_path(ticket)
-    if not os.path.isfile(path):
+    filename = _feedback_attachment_path(ticket)
+    attachment = read_upload('feedback', filename)
+    if attachment is None:
         abort(404)
     extension = ticket.attachment_name.rsplit('.', 1)[-1]
-    return send_file(path, mimetype='application/octet-stream', as_attachment=True,
-                     download_name=f'{ticket.ticket_id}-attachment.{extension}')
+    return uploaded_bytes_response(
+        attachment, f'{ticket.ticket_id}-attachment.{extension}',
+        'application/octet-stream', as_attachment=True,
+    )
 
 
 @main.route('/staff/feedback', methods=['GET'])
@@ -1486,10 +1543,10 @@ def _comparison_record(application):
     filename = application.submitted_resume or application.user.cv_file
     resume_text = ''
     if filename:
-        resume_path = os.path.join(current_app.config['UPLOAD_FOLDER_CV'], filename)
-        if os.path.isfile(resume_path):
+        resume_content = read_upload('cv', filename)
+        if resume_content is not None:
             try:
-                resume_text = extract_resume_text(resume_path)
+                resume_text = extract_resume_text(BytesIO(resume_content), filename)
             except (OSError, ValueError):
                 logging.warning('Could not read resume for application %s', application.id)
     feedback_data = mongo_safe_find_one({'application_id': str(application.id)}) or {}
@@ -1617,10 +1674,11 @@ def student_application_resume(application_id):
     application = Application.query.get_or_404(application_id)
     if application.user_id != g.user.id or not application.submitted_resume:
         abort(404)
-    upload_dir = os.path.abspath(current_app.config['UPLOAD_FOLDER_CV'])
-    if not os.path.isfile(os.path.join(upload_dir, application.submitted_resume)):
+    resume = read_upload('cv', application.submitted_resume)
+    if resume is None:
         abort(404)
-    return send_from_directory(upload_dir, application.submitted_resume, as_attachment=False, download_name=application.submitted_resume)
+    mimetype = mimetypes.guess_type(application.submitted_resume)[0] or 'application/octet-stream'
+    return uploaded_bytes_response(resume, application.submitted_resume, mimetype)
 
 
 @main.route('/recruiter/screening/application/<int:application_id>/resume')
@@ -1630,10 +1688,11 @@ def recruiter_application_resume(application_id):
     if application.job.user_id != g.user.id:
         abort(403)
     filename = application.submitted_resume or application.user.cv_file
-    upload_dir = os.path.abspath(current_app.config['UPLOAD_FOLDER_CV'])
-    if not filename or not os.path.isfile(os.path.join(upload_dir, filename)):
+    resume = read_upload('cv', filename) if filename else None
+    if resume is None:
         abort(404)
-    return send_from_directory(upload_dir, filename, as_attachment=False, download_name=filename)
+    mimetype = mimetypes.guess_type(filename)[0] or 'application/octet-stream'
+    return uploaded_bytes_response(resume, filename, mimetype)
 
 @main.route('/student/interview/<int:application_id>', methods=['GET', 'POST'])
 @role_required('student')
@@ -1659,11 +1718,11 @@ def student_interview(application_id):
     )
 
     if interview is None:
-        resume_path = os.path.join(current_app.config['UPLOAD_FOLDER_CV'], application.submitted_resume) if application.submitted_resume else None
         resume_text = ''
-        if resume_path and os.path.exists(resume_path):
+        resume_content = read_upload('cv', application.submitted_resume) if application.submitted_resume else None
+        if resume_content is not None:
             try:
-                resume_text = extract_resume_text(resume_path)
+                resume_text = extract_resume_text(BytesIO(resume_content), application.submitted_resume)
             except Exception as exc:
                 logging.warning('Could not read resume for AI interview generation: %s', exc)
         job_description = application.job.description
@@ -1780,10 +1839,10 @@ def student_interview(application_id):
                 continue
             resume_text = ''
             if application.submitted_resume:
-                resume_path = os.path.join(current_app.config['UPLOAD_FOLDER_CV'], application.submitted_resume)
-                if os.path.exists(resume_path):
+                resume_content = read_upload('cv', application.submitted_resume)
+                if resume_content is not None:
                     try:
-                        resume_text = extract_resume_text(resume_path)
+                        resume_text = extract_resume_text(BytesIO(resume_content), application.submitted_resume)
                     except Exception:
                         resume_text = ''
             result = evaluate_interview_response(question, answer, evaluation_context, resume_text)
@@ -1876,20 +1935,16 @@ def student_profile():
                 flash('Resume must be PDF, DOC, DOCX, or TXT.', 'danger')
                 return redirect(url_for('main.student_profile'))
             filename = secure_filename(resume.filename)
-            upload_dir = os.path.join(current_app.config['UPLOAD_FOLDER_CV'])
-            os.makedirs(upload_dir, exist_ok=True)
-            saved_path = os.path.join(upload_dir, f"profile_{g.user.id}_{int(time.time())}_{filename}")
-            resume.save(saved_path)
-            g.user.cv_file = os.path.basename(saved_path)
+            saved_name = f"profile_{g.user.id}_{uuid.uuid4().hex}_{filename}"
+            save_upload('cv', saved_name, resume)
+            g.user.cv_file = saved_name
         if profile_photo and profile_photo.filename:
             ext = os.path.splitext(profile_photo.filename)[1].lower()
             if ext not in {'.png', '.jpg', '.jpeg', '.webp'}:
                 flash('Profile photo must be PNG, JPG, JPEG, or WEBP.', 'danger')
                 return redirect(url_for('main.student_profile'))
-            photo_dir = os.path.join(current_app.static_folder, 'uploads', 'photos')
-            os.makedirs(photo_dir, exist_ok=True)
-            photo_name = secure_filename(f'profile_{g.user.id}_{int(time.time())}{ext}')
-            profile_photo.save(os.path.join(photo_dir, photo_name))
+            photo_name = secure_filename(f'profile_{g.user.id}_{uuid.uuid4().hex}{ext}')
+            save_upload('photos', photo_name, profile_photo)
             g.user.profile_photo = photo_name
         db.session.commit()
         flash('Profile updated successfully.', 'success')
@@ -2059,10 +2114,9 @@ def settings():
             if 'profile_photo' in request.files:
                 profile_photo = request.files['profile_photo']
                 if profile_photo and allowed_file(profile_photo.filename, {'jpg', 'jpeg', 'png'}):
-                    photo_filename = secure_filename(profile_photo.filename)
-                    photo_dir = os.path.join(current_app.static_folder, 'uploads', 'photos')
-                    os.makedirs(photo_dir, exist_ok=True)
-                    profile_photo.save(os.path.join(photo_dir, photo_filename))
+                    extension = os.path.splitext(profile_photo.filename)[1].lower()
+                    photo_filename = secure_filename(f'profile_{user.id}_{uuid.uuid4().hex}{extension}')
+                    save_upload('photos', photo_filename, profile_photo)
                     user.profile_photo = photo_filename
 
             # Commit changes to the database
@@ -2081,10 +2135,9 @@ def settings():
             if 'cv_file' in request.files:
                 cv_file = request.files['cv_file']
                 if cv_file and allowed_file(cv_file.filename, {'pdf'}):
-                    cv_filename = secure_filename(cv_file.filename)
-                    cv_dir = current_app.config['UPLOAD_FOLDER_CV']
-                    os.makedirs(cv_dir, exist_ok=True)
-                    cv_file.save(os.path.join(cv_dir, cv_filename))
+                    extension = os.path.splitext(cv_file.filename)[1].lower()
+                    cv_filename = secure_filename(f'cv_{user.id}_{uuid.uuid4().hex}{extension}')
+                    save_upload('cv', cv_filename, cv_file)
                     user.cv_file = cv_filename
 
             # Commit changes to the database
@@ -2132,13 +2185,13 @@ def apply(job_id):
         flash('Please upload your CV in settings before applying.', 'danger')
         return redirect(url_for('main.settings'))
 
-    cv_path = os.path.join(current_app.config['UPLOAD_FOLDER_CV'], g.user.cv_file)
-    if not os.path.isfile(cv_path):
+    cv_content = read_upload('cv', g.user.cv_file)
+    if cv_content is None:
         flash('CV file not found. Please upload again.', 'danger')
         return redirect(url_for('main.settings'))
 
     try:
-        with pdfplumber.open(cv_path) as pdf:
+        with pdfplumber.open(BytesIO(cv_content)) as pdf:
             text = ''.join(page.extract_text() for page in pdf.pages if page.extract_text())
     except Exception as e:
         logging.error(f"Failed to process CV: {e}")
@@ -2959,7 +3012,7 @@ def _interview_payload(interview):
             'id': candidate.id,
             'name': f'{candidate.first_name} {candidate.last_name}',
             'email': candidate.email,
-            'photo': url_for('static', filename=f'uploads/photos/{candidate.profile_photo}') if candidate.profile_photo else url_for('static', filename='images/default-profile.png'),
+            'photo': uploaded_media_url('photos', candidate.profile_photo) if candidate.profile_photo else url_for('static', filename='images/default-profile.png'),
             'cv_file': candidate.cv_file,
         },
         'job': {'id': job.id, 'title': job.title},
@@ -3172,11 +3225,8 @@ def analyze_resume():
     resume_terms = set(re.findall(r'[a-zA-Z][a-zA-Z+#.-]{2,}', screened_text.lower()))
     matched_terms = sorted(job_terms & resume_terms)
     word_count = len(screened_text.split())
-    saved_name = f"screened_{int(time.time())}_{filename}"
-    upload_folder = current_app.config['UPLOAD_FOLDER_CV']
-    os.makedirs(upload_folder, exist_ok=True)
-    resume.stream.seek(0)
-    resume.save(os.path.join(upload_folder, saved_name))
+    saved_name = f"screened_{uuid.uuid4().hex}_{filename}"
+    save_upload('cv', saved_name, resume)
 
     return jsonify({
         'filename': filename,
@@ -3297,10 +3347,10 @@ def compare_resumes(job_id):
         filename = application.submitted_resume or candidate.cv_file
         resume_text = ''
         if filename:
-            resume_path = os.path.join(current_app.config['UPLOAD_FOLDER_CV'], filename)
-            if os.path.isfile(resume_path):
+            resume_content = read_upload('cv', filename)
+            if resume_content is not None:
                 try:
-                    resume_text = extract_resume_text(resume_path)
+                    resume_text = extract_resume_text(BytesIO(resume_content), filename)
                 except (OSError, ValueError):
                     logging.warning('Could not read resume for application %s', application.id)
         feedback_data = mongo_safe_find_one({'application_id': str(application.id)}) or {}

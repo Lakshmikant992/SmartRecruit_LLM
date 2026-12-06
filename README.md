@@ -31,15 +31,15 @@ To set up the RucRut application locally, follow these steps:
 
 ### **Requirements**
 - **Python 3.11+**
-- **Flask 2.2.3**
-- **MongoDB 4.7.0**
-- **SQLAlchemy 2.0.8**
+- **Flask 3.1.1** (see `requirements.txt`)
+- **PostgreSQL or SQLite** through SQLAlchemy
+- **MongoDB Atlas** for document-store features
 
 ### **Steps**
 1. **Obtain the repository**:
    ```bash
-   git clone git@github.com:Lakshmikant992/RucRut.git
-   cd RucRut
+   git clone https://github.com/Lakshmikant992/SmartRecruit_LLM.git
+   cd SmartRecruit_LLM
    ```
 
 2. **Install required packages**:
@@ -50,21 +50,18 @@ To set up the RucRut application locally, follow these steps:
 3. **Set up environment variables**:
    - Ensure to configure your `.env` file with the necessary environment variables for the Flask application, MongoDB connection, and Hugging Face API credentials.
 
-4. **Initialize the database**:
-   - Set up your SQLite database:
-     ```bash
-     flask db upgrade
-     ```
-
-5. **Run the Flask application**:
+4. **Run the Flask application**:
    ```bash
-   flask run
+   python run.py
    ```
    The application will be available on `http://localhost:5000`.
 
+The app creates missing tables and applies the existing additive schema checks on
+startup. This repository does not include Flask-Migrate revision files, so do not
+run `flask db upgrade` as a substitute for reviewed schema migrations.
+
 For local development, sessions use Flask's signed secure-cookie backend by
-default. Set `SESSION_TYPE=filesystem`, `SESSION_TYPE=redis`, or
-`SESSION_TYPE=sqlalchemy` only when you need a server-side session backend.
+default. Set `SESSION_TYPE=redis` only if you configure a shared Redis service.
 Production deployments should always set a strong `SECRET_KEY`.
 
 ### Account and candidate features
@@ -177,40 +174,98 @@ This project is licensed under the **3DSF License**.
 
 ## **SmartRecruit_LLM**
 
-This project is also available on GitHub: [SmartRecruit_LLM](https://github.com/Lakshmikant992/SmartRecruit_LLM.git)
+This project is also available on GitHub: [SmartRecruit_LLM](https://github.com/Lakshmikant992/SmartRecruit_LLM)
 
 ## Free-tier deployment
 
-The repository includes `render.yaml` for a single Render Web Service. Because the
-frontend is server-rendered Flask/Jinja, the same HTTPS service serves the pages and
-the API; no separate JavaScript frontend build is required.
+The checked-in [Render Blueprint](./render.yaml) deploys the existing Flask/Jinja
+application as one web service. GitHub Actions runs tests on pushes to `main` and
+pull requests; Render is configured to deploy a push to `main` only after all
+repository checks pass. No separate frontend, Docker service, or paid compute is
+required.
 
 Recommended free-tier services:
 
 - **Application:** Render Free Web Service
 - **Relational database:** Neon Free PostgreSQL
-- **Document database:** MongoDB Atlas Free cluster
+- **Document database:** MongoDB Atlas M0 Free cluster
+- **Uploads:** Cloudflare R2 Standard storage, using the monthly free allowance
 
-Create the Neon and Atlas databases first, then create the Render service from this
-repository. Configure the following Render environment variables without committing
-their values:
+### One-time setup
 
-`SECRET_KEY`, `DATABASE_URL`, `MONGO_URI`, `MONGO_DB_NAME`, `API_TOKEN`,
-`APP_ENV=production`, `SESSION_TYPE=filesystem`, `CORS_ORIGINS`, and
-`MAX_CONTENT_LENGTH=16777216`.
+1. **Create the databases.** Create a Neon Free project and copy its PostgreSQL
+   connection string with TLS enabled. Create a MongoDB Atlas M0 cluster, database
+   user, and network access rule for Render; copy its `mongodb+srv://` URI. Keep
+   both database credentials private.
+2. **Create persistent upload storage.** Create an R2 Standard bucket and an S3
+   API token restricted to that bucket with object read/write access. Copy the
+   account-specific R2 endpoint, bucket name, access key, and secret key. Use the
+   Standard class so the documented free allowance applies. Existing files in a
+   local `app/static/uploads` directory are not copied automatically; migrate any
+   files that must be retained to the matching `cv/`, `photos/`, or `feedback/`
+   bucket prefix before switching production traffic.
+3. **Connect GitHub to Render.** In Render, choose **New → Blueprint**, authorize
+   GitHub if prompted, select `Lakshmikant992/SmartRecruit_LLM` and branch `main`,
+   then review `render.yaml`. Keep the Web Service plan set to **Free**. Configure
+   the prompted database and R2 values before the first deployment; production
+   startup intentionally refuses SQLite, missing MongoDB, or local-only uploads.
+   Do not add a Render Postgres database or paid resource.
+4. **Wait for the first successful deployment.** The Blueprint has
+   `autoDeployTrigger: checksPass`: the GitHub Actions `deployment-check` workflow
+   must pass before Render automatically deploys each later commit pushed to
+   `main`. The same Flask service serves both HTML pages and backend routes.
+5. **Verify the live service.** Open the Render `onrender.com` URL and its
+   `/healthz` endpoint. Health returns `200` only when PostgreSQL, configured
+   MongoDB, and object storage respond. The admin sidebar's **Deployment Status**
+   page shows application/backend state, configuration checks, GitHub build runs,
+   and Render deploy history. To enable Render deploy history, create a
+   **read-only** Render API key with service/deploy read access and configure
+   `RENDER_API_KEY` and the service ID (`RENDER_SERVICE_ID`) in the service's
+   environment. Render supplies `RENDER_SERVICE_ID` automatically. The page links
+   to Render for the actual deploy/build logs; the key is never sent to the browser.
+   GitHub Actions status for this public repo is read through GitHub's public API.
 
-Render uses `pip install -r requirements.txt` to build and
-`gunicorn --bind 0.0.0.0:$PORT --workers 1 --threads 2 --timeout 120 run:app` to
-start. The health check is `/healthz`. The application creates missing relational
-tables on startup and applies its existing additive schema checks; there is no
-committed Flask-Migrate revision history yet, so review a production schema migration
-before changing existing tables.
+The Blueprint generates `SECRET_KEY`; do not commit real credentials. See
+`.env.example` for the full variable list. Hugging Face (`API_TOKEN`), SMTP, and
+Render monitoring are optional; without them, AI calls, email, and live Render
+history are unavailable and the status page says so. There is deliberately no
+**Deploy Now** button because this application does not implement a separate
+authenticated deploy trigger.
 
-Free Render filesystems are ephemeral, so uploaded CVs, profile photos, and local
-filesystem sessions are not durable across restarts. Use object storage and Redis
-before treating this as a production system with persistent uploads or shared sessions.
-Render Free Web Services also sleep after inactivity, and Neon Free and MongoDB Atlas
-Free have storage, compute, and throughput limits. See `.env.example` for local
-variable names and `render.yaml` for the deployment contract.
+### Production behavior and free-tier limits
+
+Render installs `requirements.txt` and starts
+`gunicorn --bind 0.0.0.0:$PORT --workers 1 --threads 2 --timeout 120 run:app`.
+The single worker preserves the existing in-process interview reminder behavior.
+Secure-cookie sessions work without a local session directory. All CVs, photos,
+and feedback attachments go through the storage adapter; production requires the
+configured S3-compatible bucket and does not fall back to Render's ephemeral disk.
+
+Render Free services sleep after 15 minutes without traffic and can take about a
+minute to wake; their local filesystem is discarded on restarts, deploys, and
+sleep. Render's included free web-service hours, build minutes, and bandwidth are
+limited; check its current usage dashboard and do not upgrade automatically.
+Neon Free scales to zero when idle and has compute/storage quotas. MongoDB Atlas
+M0 currently includes 512 MB storage and shared resources. Cloudflare R2 Standard
+currently includes 10 GB-month storage, 1 million Class A requests, and 10 million
+Class B requests monthly; usage above included limits can be billed if billing is
+enabled. These free tiers have provider-specific limits and are suitable for demos
+and evaluation, not guaranteed production availability. Keep backups of important
+database records and monitor quotas.
+
+The application still creates missing SQLAlchemy tables and applies the existing
+additive schema checks on startup. These checks do not drop tables or columns, but
+there is no committed Flask-Migrate revision history; review and back up a
+production database before schema changes. The deployment does not seed or delete
+database records.
+
+Hugging Face model inference is a separate external service: API availability,
+rate limits, and possible usage charges depend on the selected model/account.
+`API_TOKEN` is optional and should be configured only after reviewing the provider's
+current pricing and data-handling terms. Interview reminders and password-reset
+emails also require an SMTP provider, which may have its own costs/limits. Local
+Sentence Transformer embeddings are excluded from the free web build to avoid its
+large model/runtime footprint; install `requirements-local-ai.txt` only for local
+development where that optional feature is explicitly enabled.
 
 ---

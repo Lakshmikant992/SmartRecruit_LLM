@@ -10,14 +10,16 @@ __pycache__/
 
 # Flask runtime state
 flask_session/
-instance/*.db
-instance/*.sqlite
-instance/*.sqlite3
-instance/feedback_uploads/
+instance/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.log
 
 # User-generated uploads
-app/static/uploads/cv/
-app/static/uploads/photos/
+uploads/
+app/static/uploads/
 
 # Generated report exports
 *.pdf

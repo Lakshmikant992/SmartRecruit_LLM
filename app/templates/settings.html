@@ -16,7 +16,7 @@
         <!-- Profile Photo Section -->
         <div class="profile-photo-container">
             {% if user.profile_photo %}
-            <img src="{{ url_for('static', filename='uploads/photos/' ~ user.profile_photo) }}" alt="Profile Photo" class="profile-photo">
+            <img src="{{ upload_url('photos', user.profile_photo) }}" alt="Profile Photo" class="profile-photo">
             {% else %}
             <p>No Profile Photo</p>
             {% endif %}
@@ -68,7 +68,7 @@
         {% if user.cv_file %}
         <div class="cv-display">
             <h3>Current CV:</h3>
-            <embed src="{{ url_for('static', filename='uploads/cv/' ~ user.cv_file) }}" type="application/pdf" width="100%" height="600px" />
+            <embed src="{{ url_for('main.account_resume') }}" type="application/pdf" width="100%" height="600px" />
         </div>
         {% endif %}
     </div>

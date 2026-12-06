@@ -30,6 +30,10 @@
   th { color:#667085; font-size:11px; text-transform:uppercase; letter-spacing:.04em; }
   .badge { display:inline-block; padding:4px 8px; border-radius:999px; font-size:11px; font-weight:800; background:#edf1f4; color:#45515d; }
   .badge.good { background:#def4e8; color:#17633c; }.badge.warn { background:#fff0cc; color:#835b00; }.badge.bad { background:#f9dfdf; color:#8f3030; }
+  .deployment-actions { display:flex; flex-wrap:wrap; gap:9px; margin:14px 0 20px; }
+  .deployment-checks { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; }
+  .deployment-check { display:flex; justify-content:space-between; gap:14px; align-items:center; padding:11px 13px; border:1px solid var(--border-color); border-radius:9px; }
+  .deployment-alert { margin:0 0 16px; padding:13px 15px; border:1px solid #fecaca; border-radius:9px; background:#fef2f2; color:#991b1b; }
   .row-actions { display:flex; flex-wrap:wrap; gap:5px; }.row-actions form { display:inline; }
   .empty { padding:26px; text-align:center; color:#788493; border:1px dashed #ccd5dd; border-radius:8px; }
   .create-form { display:grid; grid-template-columns:repeat(5, 1fr); gap:8px; margin-bottom:18px; }
@@ -165,7 +169,7 @@
     <div class="muted">{{ user.first_name }} {{ user.last_name }} · Administrator</div>
   </header>
   <nav class="admin-nav" aria-label="Admin sections">
-    {% for key, label in [('overview','Dashboard'),('users','Recruiters & Candidates'),('jobs','Jobs'),('interviews','Interviews'),('reports','Reports'),('settings','Settings')] %}
+    {% for key, label in [('overview','Dashboard'),('users','Recruiters & Candidates'),('jobs','Jobs'),('interviews','Interviews'),('reports','Reports'),('deployment','Deployment Status'),('settings','Settings')] %}
       <a class="{{ 'active' if section == key else '' }}" href="{{ url_for('main.admin_dashboard', section=key) }}">{{ label }}</a>
     {% endfor %}
     <a href="{{ url_for('main.staff_feedback') }}">Student Feedback</a>
@@ -214,6 +218,60 @@
   <section class="panel"><h2>AI interview oversight</h2>{% if interviews %}<div class="table-wrap"><table><thead><tr><th>Candidate</th><th>Job / Recruiter</th><th>Status</th><th>Score</th><th>Date</th><th>Access and assignment</th></tr></thead><tbody>{% for interview in interviews %}<tr><td><strong>{{ interview.application.user.first_name }} {{ interview.application.user.last_name }}</strong><br><span class="muted">{{ interview.application.user.email }}</span></td><td>{{ interview.application.job.title }}<br><span class="muted">{{ interview.application.job.recruiter.first_name }} {{ interview.application.job.recruiter.last_name }}</span></td><td><span class="badge {{ 'good' if interview.status == 'Completed' else 'warn' }}">{{ interview.status }}</span></td><td>{{ interview.overall_score if interview.overall_score is not none else '—' }}/10</td><td>{{ (interview.completed_at or interview.created_at).strftime('%b %d, %Y') }}</td><td><div class="row-actions"><form method="post" action="{{ url_for('main.admin_application_access', application_id=interview.application.id) }}"><select name="action"><option value="pending">Pending</option><option value="granted">Grant</option><option value="completed">Completed</option><option value="reset">Reset</option></select><button type="submit">Apply</button></form><form method="post" action="{{ url_for('main.admin_reassign_application', application_id=interview.application.id) }}"><select name="job_id">{% for job in jobs %}<option value="{{ job.id }}" {{ 'selected' if job.id == interview.application.job_id else '' }}>{{ job.title }}</option>{% endfor %}</select><select name="recruiter_id">{% for recruiter in recruiters %}<option value="{{ recruiter.id }}" {{ 'selected' if recruiter.id == interview.interviewer_id else '' }}>{{ recruiter.first_name }} {{ recruiter.last_name }}</option>{% endfor %}</select><button class="secondary" type="submit">Reassign</button></form></div></td></tr>{% endfor %}</tbody></table></div>{% else %}<div class="empty">No interviews are available.</div>{% endif %}</section>
   {% elif section == 'settings' %}
   <section class="panel"><h2>Admin settings</h2><p class="muted">Account and permission changes are managed through the user management controls. Shared recruiter and candidate dashboards read these same database records on refresh.</p></section>
+  {% elif section == 'deployment' %}
+  {% set deployment = deployment_status %}
+  {% if deployment.failure_notification %}<div class="deployment-alert" role="alert"><strong>Build/deployment failure:</strong> {{ deployment.failure_notification }}{% if deployment.latest_workflow_run and deployment.latest_workflow_run.url %}<a href="{{ deployment.latest_workflow_run.url }}" target="_blank" rel="noopener noreferrer">Open failed GitHub check</a>{% endif %}</div>{% endif %}
+  <section class="metric-grid">
+    <div class="metric-card"><span>Application status</span><strong>{{ deployment.application_status|replace('_',' ')|title }}</strong></div>
+    <div class="metric-card"><span>Backend health</span><strong>{{ deployment.backend_status }}</strong></div>
+    <div class="metric-card"><span>Latest deployment</span><strong>{{ deployment.latest_deployment.status|replace('_',' ')|title if deployment.latest_deployment else 'Unavailable' }}</strong></div>
+    <div class="metric-card"><span>Last successful deployment</span><strong>{{ deployment.last_successful_deployment.created_at if deployment.last_successful_deployment else 'Unavailable' }}</strong></div>
+  </section>
+  <div class="deployment-actions">
+    {% if deployment.public_url %}<a class="button" href="{{ deployment.public_url }}" target="_blank" rel="noopener noreferrer">Open Live Website</a>{% endif %}
+    <a class="button secondary" href="{{ deployment.render_dashboard_url }}" target="_blank" rel="noopener noreferrer">Open Render Dashboard</a>
+    {% if deployment.health_url %}<a class="button secondary" href="{{ deployment.health_url }}" target="_blank" rel="noopener noreferrer">Check Application Health</a>{% endif %}
+    <a class="button secondary" href="{{ deployment.github_url }}" target="_blank" rel="noopener noreferrer">View GitHub Repository</a>
+    <a class="button secondary" href="{{ deployment.deployment_instructions_url }}" target="_blank" rel="noopener noreferrer">View Deployment Instructions</a>
+  </div>
+  <section class="panel">
+    <h2>Backend health checks</h2>
+    <div class="deployment-checks">
+      {% for name, state in deployment.backend_checks.items() %}
+      <div class="deployment-check"><strong>{{ name|replace('_',' ')|title }}</strong><span class="badge {{ 'good' if state == 'ok' else 'warn' if state == 'not_configured' else 'bad' }}">{{ state|replace('_',' ')|title }}</span></div>
+      {% endfor %}
+    </div>
+  </section>
+  <section class="panel" style="margin-top:16px">
+    <h2>Environment configuration checklist</h2>
+    <div class="deployment-checks">
+      {% for item in deployment.checks %}
+      <div class="deployment-check"><span>{{ item.name }}{% if not item.required %} <span class="muted">(optional)</span>{% endif %}</span><span class="badge {{ 'good' if item.configured else 'bad' }}">{{ 'Configured' if item.configured else 'Missing' }}</span></div>
+      {% endfor %}
+    </div>
+  </section>
+  <section class="panel" style="margin-top:16px">
+    <h2>Recent deployments and build logs</h2>
+    {% if deployment.render_error %}<p class="muted">{{ deployment.render_error }}</p>{% endif %}
+    {% if deployment.deployments %}
+    <div class="table-wrap"><table><thead><tr><th>Created</th><th>Status</th><th>Commit</th><th>Logs</th></tr></thead><tbody>
+      {% for item in deployment.deployments %}
+      <tr><td>{{ item.created_at or 'Timestamp unavailable' }}</td><td><span class="badge {{ 'good' if item.status == 'live' else 'bad' if item.status in ['build_failed','update_failed','pre_deploy_failed'] else 'warn' }}">{{ item.status|replace('_',' ')|title }}</span></td><td>{{ item.commit or 'Commit unavailable' }}</td><td><a href="{{ item.dashboard_url }}" target="_blank" rel="noopener noreferrer">Open deployment logs</a></td></tr>
+      {% endfor %}
+    </tbody></table></div>
+    {% else %}<div class="empty">No Render deployment history is available. Configure the read-only Render API credentials to display live deployment records.</div>{% endif %}
+  </section>
+  <section class="panel" style="margin-top:16px">
+    <h2>GitHub build checks</h2>
+    {% if deployment.github_error %}<p class="muted">{{ deployment.github_error }}</p>{% endif %}
+    {% if deployment.github_runs %}
+    <div class="table-wrap"><table><thead><tr><th>Workflow</th><th>Status</th><th>Conclusion</th><th>Started</th><th>Run</th></tr></thead><tbody>
+      {% for run in deployment.github_runs %}
+      <tr><td>{{ run.name }}</td><td>{{ run.status|title }}</td><td><span class="badge {{ 'good' if run.conclusion == 'success' else 'bad' if run.conclusion == 'failure' else 'warn' }}">{{ run.conclusion or 'Pending' }}</span></td><td>{{ run.created_at or 'Timestamp unavailable' }}</td><td>{% if run.url %}<a href="{{ run.url }}" target="_blank" rel="noopener noreferrer">View run</a>{% else %}Unavailable{% endif %}</td></tr>
+      {% endfor %}
+    </tbody></table></div>
+    {% else %}<div class="empty">No GitHub Actions run history is available yet.</div>{% endif %}
+  </section>
   {% endif %}
 </div>
 {% if section == 'overview' or section == 'reports' %}<script src="https://cdn.jsdelivr.net/npm/chart.js"></script><script>
