@@ -235,7 +235,10 @@ authenticated deploy trigger.
 ### Production behavior and free-tier limits
 
 Render installs `requirements.txt` and starts
-`gunicorn --bind 0.0.0.0:$PORT --workers 1 --threads 2 --timeout 120 run:app`.
+`gunicorn --bind 0.0.0.0:$PORT --workers 1 --threads 2 --timeout 120 app:app`.
+The package WSGI entry point also supports the `gunicorn app:app` command currently
+used by existing Render service settings; `run:app` remains available for local
+development and is checked in CI.
 The single worker preserves the existing in-process interview reminder behavior.
 Secure-cookie sessions work without a local session directory. All CVs, photos,
 and feedback attachments go through the storage adapter; production requires the

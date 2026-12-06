@@ -29,6 +29,8 @@ jobs:
       - name: Check production WSGI entry point
         run: python -c "from run import app; assert app.test_client().get('/healthz').status_code == 200"
       - name: Validate Gunicorn startup configuration
-        run: python -m gunicorn --check-config run:app
+        run: |
+          python -m gunicorn --check-config app:app
+          python -m gunicorn --check-config run:app
       - name: Run application tests
         run: python -m unittest discover -s tests -v

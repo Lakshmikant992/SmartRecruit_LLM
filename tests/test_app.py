@@ -30,6 +30,11 @@ class ApplicationBaselineTests(unittest.TestCase):
             db.session.remove()
             db.drop_all()
             db.engine.dispose()
+        from app import app as wsgi_application
+        if wsgi_application._application is not None:
+            with wsgi_application._application.app_context():
+                db.session.remove()
+                db.engine.dispose()
         if os.path.exists(database_path):
             os.remove(database_path)
 
@@ -87,6 +92,15 @@ class ApplicationBaselineTests(unittest.TestCase):
         self.assertEqual(response.get_json()['status'], 'ok')
         self.assertEqual(response.get_json()['checks']['database'], 'ok')
         self.assertEqual(response.get_json()['checks']['object_storage'], 'ok')
+
+    def test_existing_gunicorn_app_entrypoint_serves_health(self):
+        from app import app as wsgi_application
+        from werkzeug.test import Client
+        from werkzeug.wrappers import Response
+
+        response = Client(wsgi_application, Response).get('/healthz')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['status'], 'ok')
 
     def test_local_upload_storage_round_trip(self):
         filename = 'deployment-storage-test.txt'

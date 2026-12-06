@@ -261,3 +261,19 @@ def create_app():
 
         _start_interview_reminder_worker(app)
         return app
+
+
+class _LazyWSGIApplication:
+    def __init__(self):
+        self._application = None
+        self._lock = threading.Lock()
+
+    def __call__(self, environ, start_response):
+        if self._application is None:
+            with self._lock:
+                if self._application is None:
+                    self._application = create_app()
+        return self._application(environ, start_response)
+
+
+app = _LazyWSGIApplication()
