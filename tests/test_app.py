@@ -522,6 +522,59 @@ class ApplicationBaselineTests(unittest.TestCase):
             302,
         )
 
+    def test_recruiter_can_assign_hiring_manager_when_organization_has_none(self):
+        with self.app.app_context():
+            recruiter = User(
+                first_name='Empty',
+                last_name='Organization',
+                company_name='New Organization',
+                email='empty-org-recruiter@example.com',
+                phone_number='1234567890',
+                birthday='1990-01-01',
+                password=generate_password_hash('password123'),
+                role='recruiter',
+            )
+            manager = User(
+                first_name='Available',
+                last_name='Manager',
+                company_name='Existing Organization',
+                email='available-manager@example.com',
+                phone_number='1234567890',
+                birthday='1985-01-01',
+                password=generate_password_hash('password123'),
+                role='hiring_manager',
+            )
+            db.session.add_all([recruiter, manager])
+            db.session.commit()
+            recruiter_id = recruiter.id
+            manager_id = manager.id
+
+        client = self.app.test_client()
+        client.post('/sign', data={
+            'action': 'signin',
+            'email': 'empty-org-recruiter@example.com',
+            'password': 'password123',
+        })
+        page = client.get('/create_job')
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b'available-manager@example.com', page.data)
+
+        response = client.post('/create_job', data={
+            'title': 'Cross organization assignment role',
+            'location': 'Remote',
+            'experience': 'Mid level',
+            'description': 'Build and maintain Python services and APIs for a cross-organizational portal.',
+            'salary': '600000',
+            'job_type': 'Full-time',
+            'job_role': 'Engineering',
+            'hiring_manager_id': str(manager_id),
+        })
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            job = Job.query.filter_by(title='Cross organization assignment role').one()
+            self.assertEqual(job.user_id, recruiter_id)
+            self.assertEqual(job.hiring_manager_id, manager_id)
+
     def test_admin_reassignment_requires_recruiter_to_own_selected_job(self):
         with self.app.app_context():
             recruiter = User.query.filter_by(email='recruiter@example.com').first()

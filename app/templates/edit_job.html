@@ -56,6 +56,9 @@
                 <option value="{{ manager.id }}" {% if job.hiring_manager_id == manager.id %}selected{% endif %}>{{ manager.first_name }} {{ manager.last_name }} · {{ manager.email }}</option>
                 {% endfor %}
             </select>
+            {% if not hiring_managers %}
+            <small>No active hiring managers are available. Register one with the Hiring Manager role, or leave the job unassigned.</small>
+            {% endif %}
         </div>
         <button type="submit">Update Job</button>
     </form>

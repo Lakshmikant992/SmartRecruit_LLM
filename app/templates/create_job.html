@@ -56,6 +56,9 @@
                 <option value="{{ manager.id }}">{{ manager.first_name }} {{ manager.last_name }} · {{ manager.email }}</option>
                 {% endfor %}
             </select>
+            {% if not hiring_managers %}
+            <small>No active hiring managers are available. Register one with the Hiring Manager role, or create the job without an assignment.</small>
+            {% endif %}
         </div>
         <button type="submit">Create Job</button>
     </form>

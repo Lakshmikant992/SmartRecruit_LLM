@@ -88,6 +88,41 @@ def _valid_job_posting(title, location, experience, description, salary, job_rol
     return bool(re.search(r'\d', salary))
 
 
+def _organization_hiring_managers(recruiter):
+    organization_managers = (
+        User.query.filter_by(
+            role='hiring_manager',
+            company_name=recruiter.company_name,
+            is_active=True,
+        )
+        .order_by(User.first_name.asc(), User.last_name.asc())
+        .all()
+    )
+    if organization_managers:
+        return organization_managers
+    return (
+        User.query.filter_by(role='hiring_manager', is_active=True)
+        .order_by(User.first_name.asc(), User.last_name.asc())
+        .all()
+    )
+
+
+def _resolve_hiring_manager(recruiter, manager_id):
+    if not manager_id:
+        return None
+    manager = db.session.get(User, manager_id)
+    if (
+        manager is None
+        or manager.role != 'hiring_manager'
+        or not manager.is_active
+    ):
+        return None
+    available_managers = _organization_hiring_managers(recruiter)
+    if manager.id not in {item.id for item in available_managers}:
+        return None
+    return manager
+
+
 @main.app_template_filter('job_salary')
 def job_salary(value):
     return _format_salary(value)
@@ -2209,11 +2244,9 @@ def create_job():
         job_type = request.form.get('job_type', 'Full-time').strip()
         job_role = request.form.get('job_role', 'General').strip()
         manager_id = request.form.get('hiring_manager_id', type=int)
-        hiring_manager = User.query.filter_by(
-            id=manager_id, role='hiring_manager', company_name=g.user.company_name, is_active=True
-        ).first() if manager_id else None
+        hiring_manager = _resolve_hiring_manager(g.user, manager_id)
         if manager_id and hiring_manager is None:
-            flash('Choose an active hiring manager in your organization.', 'warning')
+            flash('Choose an active hiring manager from the available list.', 'warning')
             return redirect(url_for('main.create_job'))
         if not _valid_job_posting(title, location, experience, description, salary, job_role):
             flash('Please provide a genuine job title, role, location, description, and valid salary.', 'danger')
@@ -2235,9 +2268,7 @@ def create_job():
         flash('Job created successfully!', 'success')
         return redirect(url_for('main.my_jobs'))
 
-    hiring_managers = User.query.filter_by(
-        role='hiring_manager', company_name=g.user.company_name, is_active=True
-    ).order_by(User.first_name.asc()).all()
+    hiring_managers = _organization_hiring_managers(g.user)
     return render_template('create_job.html', hiring_managers=hiring_managers)
 
 @main.route('/my_jobs')
@@ -2261,11 +2292,9 @@ def edit_job(job_id):
         salary = request.form.get('salary', '').strip()
         job_role = request.form.get('job_role', job.job_role or 'General').strip()
         manager_id = request.form.get('hiring_manager_id', type=int)
-        hiring_manager = User.query.filter_by(
-            id=manager_id, role='hiring_manager', company_name=g.user.company_name, is_active=True
-        ).first() if manager_id else None
+        hiring_manager = _resolve_hiring_manager(g.user, manager_id)
         if manager_id and hiring_manager is None:
-            flash('Choose an active hiring manager in your organization.', 'warning')
+            flash('Choose an active hiring manager from the available list.', 'warning')
             return redirect(url_for('main.edit_job', job_id=job.id))
         if not _valid_job_posting(title, location, experience, description, salary, job_role):
             flash('Please provide a genuine job title, role, location, description, and valid salary.', 'danger')
@@ -2278,9 +2307,7 @@ def edit_job(job_id):
         flash('Job updated successfully!', 'success')
         return redirect(url_for('main.my_jobs'))
 
-    hiring_managers = User.query.filter_by(
-        role='hiring_manager', company_name=g.user.company_name, is_active=True
-    ).order_by(User.first_name.asc()).all()
+    hiring_managers = _organization_hiring_managers(g.user)
     return render_template('edit_job.html', job=job, hiring_managers=hiring_managers)
 
 @main.route('/delete_job/<int:job_id>', methods=['POST'])
