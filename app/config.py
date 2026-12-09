@@ -13,13 +13,21 @@ if database_url.startswith('postgres://'):
     database_url = database_url.replace('postgres://', 'postgresql+psycopg://', 1)
 elif database_url.startswith('postgresql://') and '+psycopg' not in database_url:
     database_url = database_url.replace('postgresql://', 'postgresql+psycopg://', 1)
+postgresql_configured = database_url.startswith('postgresql+psycopg://')
+engine_options = {'pool_pre_ping': True}
+if postgresql_configured:
+    engine_options.update({
+        'pool_recycle': 300,
+        'pool_timeout': 10,
+        'connect_args': {'connect_timeout': 10},
+    })
 
 
 class Config:
     APP_ENV = os.environ.get('APP_ENV', 'development').lower()
     SECRET_KEY = os.environ.get('SECRET_KEY', 'local-development-only-change-me')
     SQLALCHEMY_DATABASE_URI = database_url
-    SQLALCHEMY_ENGINE_OPTIONS = {'pool_pre_ping': True}
+    SQLALCHEMY_ENGINE_OPTIONS = engine_options
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     SESSION_TYPE = os.environ.get('SESSION_TYPE', 'secure_cookie')
     SESSION_USE_SIGNER = True
@@ -47,11 +55,16 @@ class Config:
     MONGO_URI = os.environ.get('MONGO_URI', '')
     MONGO_DB_NAME = os.environ.get('MONGO_DB_NAME', 'applications')
     MAIL_SERVER = os.environ.get('MAIL_SERVER', '')
-    MAIL_PORT = int(os.environ.get('MAIL_PORT', 587))
     MAIL_USE_TLS = os.environ.get('MAIL_USE_TLS', 'true').lower() == 'true'
+    MAIL_USE_SSL = os.environ.get('MAIL_USE_SSL', 'false').lower() == 'true'
+    MAIL_PORT = int(os.environ.get('MAIL_PORT', '465' if MAIL_USE_SSL else '587'))
     MAIL_USERNAME = os.environ.get('MAIL_USERNAME', '')
     MAIL_PASSWORD = os.environ.get('MAIL_PASSWORD', '')
-    MAIL_FROM = os.environ.get('MAIL_FROM', 'no-reply@example.com')
+    MAIL_DEFAULT_SENDER = os.environ.get(
+        'MAIL_DEFAULT_SENDER',
+        os.environ.get('MAIL_FROM', 'no-reply@example.com'),
+    )
+    MAIL_FROM = os.environ.get('MAIL_FROM', MAIL_DEFAULT_SENDER)
     ENABLE_INTERVIEW_REMINDERS = os.environ.get('ENABLE_INTERVIEW_REMINDERS', 'true').lower() == 'true'
     CORS_ORIGINS = [origin.strip() for origin in os.environ.get('CORS_ORIGINS', '').split(',') if origin.strip()]
     MAX_CONTENT_LENGTH = int(os.environ.get('MAX_CONTENT_LENGTH', 16 * 1024 * 1024))

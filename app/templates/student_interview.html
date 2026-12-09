@@ -11,7 +11,7 @@
     {% if interview.status == 'Completed' or completed %}
       <div class="notice">Interview completed.</div>
       {% if evaluation_report %}
-      <p class="score">Overall score: {{ evaluation_report.get('overall_score', 0) }}/100</p>
+      {% if evaluation_report.get('overall_score') is not none %}<p class="score">Overall score: {{ evaluation_report.get('overall_score') }}/100</p>{% else %}<p class="score">No automated score was generated</p>{% endif %}
       <p>{{ evaluation_report.get('summary', 'Your interview responses have been saved for recruiter review.') }}</p>
       <div class="report-grid">{% for label, key in [('Technical knowledge','technical_knowledge'),('Communication','communication'),('Problem solving','problem_solving'),('Confidence evidence','confidence'),('Job compatibility','job_compatibility')] %}<div class="report-score"><strong>{{ evaluation_report.get(key, '—') }}{% if evaluation_report.get(key) is not none %}/100{% endif %}</strong><span>{{ label }}</span></div>{% endfor %}</div>
       {% else %}<p class="score">Interview submitted for recruiter review</p>{% endif %}

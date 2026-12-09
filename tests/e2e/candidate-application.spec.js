@@ -21,7 +21,7 @@ test('candidate searches, uploads a resume, applies, and reads back the persiste
   await expect(page).toHaveURL(/\/student\/applications\/?$/);
   const application = page.locator('.application-card').filter({ hasText: 'E2E Application Role' });
   await expect(application).toContainText('Applied');
-  await expect(application).toContainText('AI match');
+  await expect(application).toContainText('Resume match');
   await page.reload();
   await expect(
     page.locator('.application-card').filter({ hasText: 'E2E Application Role' }),

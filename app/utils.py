@@ -16,6 +16,24 @@ _model = None
 _sentence_transformer_util = None
 
 
+def _generated_text(payload):
+    if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+        text = payload[0].get('generated_text')
+    elif isinstance(payload, dict):
+        text = payload.get('generated_text')
+    else:
+        text = None
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError('AI provider returned an unsupported response.')
+    return text
+
+
+def _ai_request_log(message, error):
+    response = getattr(error, 'response', None)
+    status_code = getattr(response, 'status_code', None)
+    logging.warning('%s (status=%s, error=%s)', message, status_code or 'n/a', type(error).__name__)
+
+
 def get_model():
     """Load local embeddings only when explicitly enabled; otherwise use lexical scoring."""
     global _model, _sentence_transformer, _sentence_transformer_util
@@ -201,7 +219,7 @@ def rank_resume_comparison(candidates, job_description):
     explanation = f'{ranking_summary}. ' + ('The top candidate has the strongest overlap with the job requirements.' if ranked else 'Select at least two applicants to compare.')
     return {'candidates': ranked, 'strong_match': strong_match, 'common_missing': common_missing[:8], 'summary': explanation}
 
-def generate_interview_questions(cv_text, job_description, max_retries=10, question_count=10):
+def generate_interview_questions(cv_text, job_description, max_retries=3, question_count=10):
     """
     Generates personalized interview questions based on the candidate's CV and the job description.
 
@@ -245,34 +263,34 @@ Job Description:
         "Content-Type": "application/json"
     }
 
-    for attempt in range(max_retries):
+    attempts = max(1, min(int(max_retries), 3))
+    for attempt in range(attempts):
         try:
-            response = requests.post(current_app.config['API_URL'], headers=headers, data=json.dumps(data))
+            response = requests.post(
+                current_app.config['API_URL'],
+                headers=headers,
+                json=data,
+                timeout=(5, 25),
+            )
             response.raise_for_status()
-            result = response.json()
-            logging.debug("API Response: %s", result)
-
-            # Extract questions from the generated text
-            generated_text = result[0].get('generated_text', '')
+            generated_text = _generated_text(response.json())
             questions = [line.strip() for line in generated_text.split("\n") if line.strip().endswith('?')]
-            logging.debug("Generated Questions: %s", questions)
-
-            # Ensure exactly 10 questions are returned
             if len(questions) >= question_count:
                 return questions[:question_count]
-            else:
-                logging.warning("Generated questions count is below %s. Attempt %d.", question_count, attempt + 1)
-
-        except (requests.exceptions.HTTPError, requests.exceptions.RequestException) as e:
-            # Exponential backoff for retries
-            wait_time = (2 ** attempt) + (0.1 * attempt)
-            logging.warning(f"Attempt {attempt + 1} failed. Retrying in {wait_time:.2f} seconds... Error: {e}")
-            time.sleep(wait_time)
-        except Exception as e:
-            logging.error(f"Unexpected error occurred: {e}")
+            logging.warning('AI returned fewer interview questions than requested.')
+            break
+        except requests.RequestException as error:
+            _ai_request_log('Interview question generation request failed.', error)
+            status_code = getattr(getattr(error, 'response', None), 'status_code', None)
+            if status_code and status_code not in {429, 500, 502, 503, 504}:
+                break
+            if attempt + 1 < attempts:
+                time.sleep(min(2 ** attempt, 4))
+        except (ValueError, TypeError, KeyError, IndexError) as error:
+            _ai_request_log('Interview question generation response was invalid.', error)
             break
 
-    return ["Error: Could not generate questions after multiple attempts."]
+    return ["AI interview question generation is unavailable; configure API_TOKEN or try again later."]
 
 
 def generate_interview_followup(question, answer, job_description, max_retries=1):
@@ -303,13 +321,12 @@ Follow-up question:"""
                 current_app.config['API_URL'], headers=headers, json=data, timeout=20
             )
             response.raise_for_status()
-            result = response.json()
-            generated_text = result[0].get('generated_text', '') if isinstance(result, list) and result else ''
+            generated_text = _generated_text(response.json())
             followup = generated_text.split('Follow-up question:')[-1].strip().splitlines()[0].strip(' "')
             if followup.endswith('?') and len(followup) <= 500:
                 return followup
         except (requests.RequestException, ValueError, TypeError, KeyError, IndexError) as exc:
-            logging.warning('Could not generate interview follow-up (%s): %s', attempt + 1, exc)
+            _ai_request_log('Could not generate interview follow-up.', exc)
     return None
 
 
@@ -339,8 +356,7 @@ Transcript:
             current_app.config['API_URL'], headers=headers, json=data, timeout=30
         )
         response.raise_for_status()
-        result = response.json()
-        generated_text = result[0].get('generated_text', '') if isinstance(result, list) and result else ''
+        generated_text = _generated_text(response.json())
         start, end = generated_text.find('{'), generated_text.rfind('}')
         if start < 0 or end < start:
             raise ValueError('AI evaluation did not return JSON.')
@@ -361,7 +377,7 @@ Transcript:
         report['source'] = 'AI'
         return report
     except (requests.RequestException, ValueError, TypeError, KeyError, IndexError, json.JSONDecodeError) as exc:
-        logging.warning('AI transcript evaluation unavailable: %s', exc)
+        _ai_request_log('AI transcript evaluation unavailable.', exc)
         return None
 
 
@@ -386,8 +402,7 @@ Feedback: {details[:5000]}
             current_app.config['API_URL'], headers=headers, json=data, timeout=20
         )
         response.raise_for_status()
-        result = response.json()
-        generated_text = result[0].get('generated_text', '') if isinstance(result, list) and result else ''
+        generated_text = _generated_text(response.json())
         start, end = generated_text.find('{'), generated_text.rfind('}')
         if start < 0 or end < start:
             raise ValueError('Sentiment analysis did not return JSON.')
@@ -396,11 +411,11 @@ Feedback: {details[:5000]}
             raise ValueError('Sentiment analysis returned an invalid label.')
         return sentiment
     except (requests.RequestException, ValueError, TypeError, KeyError, IndexError, json.JSONDecodeError) as exc:
-        logging.warning('Feedback sentiment analysis unavailable: %s', exc)
+        _ai_request_log('Feedback sentiment analysis unavailable.', exc)
         return None
 
 
-def generate_feedback(question_text, response_text, job_description, max_retries=10):
+def generate_feedback(question_text, response_text, job_description, max_retries=3):
     """
     Generates feedback based on the candidate's response to an interview question, the question itself, and the job description, and generates a score out of 10 at the end.
 
@@ -413,6 +428,10 @@ def generate_feedback(question_text, response_text, job_description, max_retries
     Returns:
         str: The generated feedback or an error message.
     """
+    if not current_app.config.get('API_TOKEN'):
+        logging.info('Interview feedback generation skipped because API_TOKEN is not configured.')
+        return 'AI feedback is unavailable; no automated evaluation was generated.'
+
     prompt = f"""Below is an interview question, the candidate's response, and the job description. Provide concise , short and constructive feedback on the candidate's response, considering the job requirements and the context of the question. Make sure to include a score out of 10 at the end of the feedback. The score should always be formatted as 'Score: X/10'.
 
     ### Example:
@@ -445,35 +464,47 @@ def generate_feedback(question_text, response_text, job_description, max_retries
         "Content-Type": "application/json"
     }
 
-    for attempt in range(max_retries):
+    attempts = max(1, min(int(max_retries), 3))
+    for attempt in range(attempts):
         try:
-            response = requests.post(current_app.config['API_URL'], headers=headers, data=json.dumps(data))
+            response = requests.post(
+                current_app.config['API_URL'],
+                headers=headers,
+                json=data,
+                timeout=(5, 25),
+            )
             response.raise_for_status()
-            result = response.json()
-            logging.debug("API Feedback Response: %s", result)
-
-            # Extract feedback from the generated text
-            generated_text = result[0].get('generated_text', '')
-            feedback_start = generated_text.find("### Feedback:") + len("### Feedback:")
-            feedback = generated_text[feedback_start:].strip()
-            logging.debug("Extracted Feedback: %s", feedback)
-
+            generated_text = _generated_text(response.json())
+            marker = '### Feedback:'
+            feedback = generated_text.split(marker, 1)[-1].strip()
+            if not feedback:
+                raise ValueError('AI provider returned empty feedback.')
             return feedback
-
-        except (requests.exceptions.HTTPError, requests.exceptions.RequestException) as e:
-            # Exponential backoff for retries
-            wait_time = (2 ** attempt) + (0.1 * attempt)
-            logging.warning(f"Attempt {attempt + 1} failed. Retrying in {wait_time:.2f} seconds... Error: {e}")
-            time.sleep(wait_time)
-        except Exception as e:
-            logging.error(f"Unexpected error occurred: {e}")
+        except requests.RequestException as error:
+            _ai_request_log('Interview feedback generation request failed.', error)
+            status_code = getattr(getattr(error, 'response', None), 'status_code', None)
+            if status_code and status_code not in {429, 500, 502, 503, 504}:
+                break
+            if attempt + 1 < attempts:
+                time.sleep(min(2 ** attempt, 4))
+        except (ValueError, TypeError, KeyError, IndexError) as error:
+            _ai_request_log('Interview feedback generation response was invalid.', error)
             break
 
-    return "Error: Could not generate feedback after multiple attempts."
+    return 'AI feedback is unavailable; no automated evaluation was generated.'
 
 
 def evaluate_interview_response(question_text, response_text, job_description, resume_text='', max_retries=3):
-    """Return AI-style evaluation with a score and narrative feedback, with a safe local fallback."""
+    """Return a real AI evaluation or an explicit unavailable result."""
+    unavailable = {
+        'score': None,
+        'feedback': 'AI evaluation is unavailable; manual review is required.',
+        'source': 'unavailable',
+    }
+    if not current_app.config.get('API_TOKEN'):
+        logging.info('Interview response evaluation skipped because API_TOKEN is not configured.')
+        return unavailable
+
     prompt = f"""Assess the candidate's answer for relevance to the role, technical depth, clarity, and alignment to the job description. Provide concise feedback and a score out of 10 formatted exactly as 'Score: X/10'.
 
 Question: {question_text}
@@ -495,33 +526,32 @@ Resume highlights: {resume_text[:1500]}
         "Content-Type": "application/json",
     }
 
-    for attempt in range(max_retries):
+    attempts = max(1, min(int(max_retries), 3))
+    for attempt in range(attempts):
         try:
-            response = requests.post(current_app.config['API_URL'], headers=headers, data=json.dumps(data), timeout=30)
+            response = requests.post(
+                current_app.config['API_URL'],
+                headers=headers,
+                json=data,
+                timeout=(5, 30),
+            )
             response.raise_for_status()
-            result = response.json()
-            generated_text = result[0].get('generated_text', '') if isinstance(result, list) and result else ''
-            if generated_text:
-                feedback = generated_text.strip()
-                score = extract_score(feedback) or 0
-                if score > 0:
-                    return {'score': round(float(score), 1), 'feedback': feedback}
-        except Exception as exc:
-            logging.warning('AI interview evaluation failed (%s): %s', attempt + 1, exc)
-            time.sleep(0.5 * (attempt + 1))
-
-    keywords = set(re.findall(r'[a-zA-Z][a-zA-Z+#.-]{2,}', (job_description or '').lower()))
-    answer_tokens = set(re.findall(r'[a-zA-Z][a-zA-Z+#.-]{2,}', (response_text or '').lower()))
-    overlap = len(keywords & answer_tokens)
-    score = round(min(10.0, max(0.0, (overlap / max(len(keywords), 1)) * 10 + (0.8 if len(response_text.strip().split()) > 20 else 0.4))), 1)
-    if not response_text.strip():
-        score = 0.0
-    fallback_feedback = (
-        f"The response shows {'good' if overlap else 'limited'} alignment with the role requirements. "
-        f"It {'demonstrates relevant experience and structure' if score >= 6 else 'would benefit from more concrete examples and role-specific detail'}."
-        f" Score: {score:.1f}/10"
-    )
-    return {'score': score, 'feedback': fallback_feedback}
+            generated_text = _generated_text(response.json()).strip()
+            score = extract_score(generated_text)
+            if score is not None:
+                return {'score': round(float(score), 1), 'feedback': generated_text, 'source': 'AI'}
+            raise ValueError('AI provider response did not contain a score.')
+        except requests.RequestException as error:
+            _ai_request_log('Interview response evaluation request failed.', error)
+            status_code = getattr(getattr(error, 'response', None), 'status_code', None)
+            if status_code and status_code not in {429, 500, 502, 503, 504}:
+                break
+            if attempt + 1 < attempts:
+                time.sleep(min(2 ** attempt, 4))
+        except (ValueError, TypeError, KeyError, IndexError) as error:
+            _ai_request_log('Interview response evaluation response was invalid.', error)
+            break
+    return unavailable
 
 
 def convert_keys_to_strings(data):

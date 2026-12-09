@@ -44,7 +44,7 @@
         <h2>{{ candidate.name }}</h2>
         <div class="muted">Applied {{ candidate.applied_at.strftime('%b %d, %Y') if candidate.applied_at else 'N/A' }}</div>
         <div class="score">{{ '%.0f'|format(candidate.match_score) }}%</div>
-        <div class="muted">Overall AI match score · Rank #{{ candidate.rank }}</div>
+        <div class="muted">Overall resume match score · Rank #{{ candidate.rank }}</div>
         {% if candidate.resume_filename %}<a class="action" href="{{ url_for('main.recruiter_application_resume', application_id=candidate.application_id) }}">View Resume</a>{% endif %}
         <a class="action" href="{{ url_for('main.recruiter_application_profile', application_id=candidate.application_id) }}">Open Candidate Profile</a>
         <a class="action" href="{{ url_for('main.interviews') }}">Quick AI Interview</a>

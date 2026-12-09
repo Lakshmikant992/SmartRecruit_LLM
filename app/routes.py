@@ -8,6 +8,7 @@ from email.message import EmailMessage
 from io import BytesIO, StringIO
 import csv
 import smtplib
+import ssl
 import os
 import uuid
 import re
@@ -27,6 +28,13 @@ from .utils import allowed_file, evaluate_cv, extract_score, generate_interview_
 from .storage import check_object_storage, delete_upload, read_upload, save_upload, uploaded_bytes_response, uploaded_media_url
 
 main = Blueprint('main', __name__)
+
+
+def get_model_or_404(model, identity):
+    instance = db.session.get(model, identity)
+    if instance is None:
+        abort(404)
+    return instance
 
 
 def mongo_safe_find_one(query):
@@ -301,27 +309,77 @@ def _interview_visible_to_user(interview):
     job = interview.application.job
     return g.user.role == 'admin' or job.user_id == g.user.id or job.hiring_manager_id == g.user.id
 
-def _notify_interview(interview, subject, body):
+def _deliver_email(address, subject, body, notification_type):
     mail_server = current_app.config.get('MAIL_SERVER')
-    if not mail_server or not interview.application.user.email:
-        logging.info('Interview email was not sent because SMTP is not configured.')
+    if not mail_server or not address:
+        current_app.logger.info('%s email was not sent because SMTP or recipient is not configured.', notification_type)
+        return False
+    use_tls = current_app.config.get('MAIL_USE_TLS', True)
+    use_ssl = current_app.config.get('MAIL_USE_SSL', False)
+    username = current_app.config.get('MAIL_USERNAME', '')
+    password = current_app.config.get('MAIL_PASSWORD', '')
+    if use_tls and use_ssl:
+        current_app.logger.error('%s email was not sent because SMTP TLS and SSL are both enabled.', notification_type)
+        return False
+    if bool(username) != bool(password):
+        current_app.logger.error('%s email was not sent because SMTP credentials are incomplete.', notification_type)
+        return False
+    if username and not (use_tls or use_ssl):
+        current_app.logger.error('%s email was not sent because authenticated SMTP requires TLS.', notification_type)
         return False
     message = EmailMessage()
     message['Subject'] = subject
-    message['From'] = current_app.config.get('MAIL_FROM', 'no-reply@localhost')
-    message['To'] = interview.application.user.email
+    message['From'] = current_app.config.get(
+        'MAIL_DEFAULT_SENDER',
+        current_app.config.get('MAIL_FROM', 'no-reply@localhost'),
+    )
+    message['To'] = address
     message.set_content(body)
     try:
-        with smtplib.SMTP(mail_server, current_app.config.get('MAIL_PORT', 587), timeout=8) as smtp:
-            if current_app.config.get('MAIL_USE_TLS', True):
-                smtp.starttls()
-            if current_app.config.get('MAIL_USERNAME'):
-                smtp.login(current_app.config['MAIL_USERNAME'], current_app.config.get('MAIL_PASSWORD', ''))
+        if use_ssl:
+            smtp_client = smtplib.SMTP_SSL(
+                mail_server,
+                current_app.config.get('MAIL_PORT', 465),
+                timeout=8,
+                context=ssl.create_default_context(),
+            )
+        else:
+            smtp_client = smtplib.SMTP(
+                mail_server,
+                current_app.config.get('MAIL_PORT', 587),
+                timeout=8,
+            )
+        with smtp_client as smtp:
+            if use_tls:
+                smtp.starttls(context=ssl.create_default_context())
+                smtp.ehlo()
+            if username:
+                smtp.login(username, password)
             smtp.send_message(message)
         return True
-    except (OSError, smtplib.SMTPException) as error:
-        logging.warning('Interview email notification failed: %s', error)
+    except smtplib.SMTPAuthenticationError as error:
+        current_app.logger.warning(
+            '%s email delivery failed: SMTP authentication rejected (code %s).',
+            notification_type,
+            error.smtp_code,
+        )
         return False
+    except (OSError, smtplib.SMTPException) as error:
+        current_app.logger.warning(
+            '%s email delivery failed (%s).',
+            notification_type,
+            type(error).__name__,
+        )
+        return False
+
+
+def _notify_interview(interview, subject, body):
+    return _deliver_email(
+        interview.application.user.email,
+        subject,
+        body,
+        'Interview',
+    )
 
 
 def _feedback_settings():
@@ -419,26 +477,7 @@ def _feedback_metrics(tickets):
 
 
 def _send_feedback_email(address, subject, body):
-    mail_server = current_app.config.get('MAIL_SERVER')
-    if not mail_server or not address:
-        logging.info('Feedback email notification was not sent because SMTP is not configured.')
-        return False
-    message = EmailMessage()
-    message['Subject'] = subject
-    message['From'] = current_app.config.get('MAIL_FROM', 'no-reply@localhost')
-    message['To'] = address
-    message.set_content(body)
-    try:
-        with smtplib.SMTP(mail_server, current_app.config.get('MAIL_PORT', 587), timeout=8) as smtp:
-            if current_app.config.get('MAIL_USE_TLS', True):
-                smtp.starttls()
-            if current_app.config.get('MAIL_USERNAME'):
-                smtp.login(current_app.config['MAIL_USERNAME'], current_app.config.get('MAIL_PASSWORD', ''))
-            smtp.send_message(message)
-        return True
-    except (OSError, smtplib.SMTPException) as error:
-        logging.warning('Feedback email notification failed: %s', error)
-        return False
+    return _deliver_email(address, subject, body, 'Feedback')
 
 
 @event.listens_for(SQLAlchemySession, 'after_commit')
@@ -557,37 +596,146 @@ def api_role_required(*allowed_roles):
         return wrapper
     return decorator
 
+@main.route('/health')
 @main.route('/healthz')
 def healthz():
-    checks = {'database': 'ok', 'mongodb': 'not_configured', 'object_storage': 'ok'}
-    healthy = True
-    try:
-        db.session.execute(text('SELECT 1'))
-    except Exception:
-        current_app.logger.exception('Health check database query failed.')
-        checks['database'] = 'unavailable'
-        healthy = False
+    app_config = current_app.config
+    production = app_config.get('APP_ENV') == 'production'
+    components = {
+        'flask': {'status': 'HEALTHY', 'required': True},
+    }
 
-    if current_app.config.get('MONGO_URI'):
+    driver = 'unknown'
+    database_host = ''
+    try:
+        engine = db.engine
+        driver = engine.dialect.name
+        database_host = (engine.url.host or '').lower()
+        db.session.execute(text('SELECT 1')).scalar_one()
+        components['sql_database'] = {'status': 'HEALTHY', 'driver': driver, 'required': True}
+    except Exception as error:
+        current_app.logger.error('Health check SQL query failed (%s).', type(error).__name__)
+        components['sql_database'] = {'status': 'UNAVAILABLE', 'driver': driver, 'required': True}
+
+    is_postgresql = driver == 'postgresql'
+    postgresql_status = (
+        components['sql_database']['status']
+        if is_postgresql else 'NOT_CONFIGURED'
+    )
+    components['postgresql'] = {
+        'status': postgresql_status,
+        'configured': is_postgresql,
+        'required': production,
+    }
+    is_neon = is_postgresql and database_host.endswith('.neon.tech')
+    components['neon'] = {
+        'status': components['sql_database']['status'] if is_neon else 'NOT_CONFIGURED',
+        'configured': is_neon,
+        'required': False,
+    }
+
+    if app_config.get('MONGO_URI'):
         if applications_collection is None:
-            checks['mongodb'] = 'unavailable'
-            healthy = False
+            mongo_status = 'UNAVAILABLE'
         else:
             try:
                 applications_collection.database.command('ping')
-                checks['mongodb'] = 'ok'
-            except Exception:
-                current_app.logger.exception('Health check MongoDB query failed.')
-                checks['mongodb'] = 'unavailable'
-                healthy = False
-    elif os.environ.get('APP_ENV', 'development').lower() == 'production':
-        checks['mongodb'] = 'not_configured'
-        healthy = False
+                mongo_status = 'HEALTHY'
+            except Exception as error:
+                current_app.logger.error('Health check MongoDB ping failed (%s).', type(error).__name__)
+                mongo_status = 'UNAVAILABLE'
+    else:
+        mongo_status = 'NOT_CONFIGURED'
+    components['mongodb'] = {
+        'status': mongo_status,
+        'configured': bool(app_config.get('MONGO_URI')),
+        'required': production,
+    }
 
-    if not check_object_storage():
-        checks['object_storage'] = 'unavailable'
-        healthy = False
-    return jsonify({'status': 'ok' if healthy else 'degraded', 'checks': checks}), 200 if healthy else 503
+    ai_configured = bool(app_config.get('API_TOKEN') and app_config.get('API_URL'))
+    components['ai'] = {
+        'status': 'DEGRADED' if ai_configured else 'NOT_CONFIGURED',
+        'configured': ai_configured,
+        'required': False,
+        'probe': 'not_run',
+    }
+    mail_configured = bool(app_config.get('MAIL_SERVER'))
+    mail_valid = (
+        not (app_config.get('MAIL_USE_TLS') and app_config.get('MAIL_USE_SSL'))
+        and bool(app_config.get('MAIL_USERNAME')) == bool(app_config.get('MAIL_PASSWORD'))
+        and (
+            not app_config.get('MAIL_USERNAME')
+            or app_config.get('MAIL_USE_TLS')
+            or app_config.get('MAIL_USE_SSL')
+        )
+    )
+    components['smtp'] = {
+        'status': (
+            'NOT_CONFIGURED' if not mail_configured
+            else 'DEGRADED' if mail_valid else 'UNAVAILABLE'
+        ),
+        'configured': mail_configured,
+        'required': False,
+        'probe': 'not_run',
+    }
+
+    secret_configured = bool(
+        app_config.get('SECRET_KEY')
+        and app_config.get('SECRET_KEY') != 'local-development-only-change-me'
+    )
+    environment_ready = (
+        not production
+        or (
+            secret_configured
+            and is_postgresql
+            and mongo_status == 'HEALTHY'
+            and app_config.get('STORAGE_BACKEND') == 's3'
+        )
+    )
+    components['environment'] = {
+        'status': 'HEALTHY' if environment_ready else 'UNAVAILABLE',
+        'required': True,
+    }
+    storage_healthy = check_object_storage()
+    components['object_storage'] = {
+        'status': 'HEALTHY' if storage_healthy else 'UNAVAILABLE',
+        'required': app_config.get('STORAGE_BACKEND') == 's3',
+    }
+
+    checks = {
+        'database': 'ok' if components['sql_database']['status'] == 'HEALTHY' else 'unavailable',
+        'mongodb': {
+            'HEALTHY': 'ok',
+            'NOT_CONFIGURED': 'not_configured',
+            'UNAVAILABLE': 'unavailable',
+        }[mongo_status],
+        'object_storage': 'ok' if storage_healthy else 'unavailable',
+    }
+    required_unavailable = any(
+        component.get('required') and component['status'] != 'HEALTHY'
+        for component in components.values()
+    )
+    optional_unavailable = any(
+        not component.get('required')
+        and component['status'] in {'DEGRADED', 'UNAVAILABLE'}
+        for component in components.values()
+    )
+    overall_status = 'degraded' if required_unavailable or optional_unavailable else 'ok'
+    return jsonify({
+        'status': overall_status,
+        'checks': checks,
+        'components': components,
+    }), 503 if required_unavailable else 200
+
+
+@main.route('/health/db')
+def health_database():
+    try:
+        db.session.execute(text('SELECT 1')).scalar_one()
+    except Exception as error:
+        current_app.logger.error('SQL health check failed (%s).', type(error).__name__)
+        return jsonify({'status': 'UNAVAILABLE', 'component': 'sql_database'}), 503
+    return jsonify({'status': 'HEALTHY', 'component': 'sql_database'}), 200
 
 
 @main.route('/media/photos/<path:filename>')
@@ -851,7 +999,7 @@ def admin_dashboard():
         deployment_status = get_deployment_status()
     return render_template('admin_dashboard.html', section=section, users=users, jobs=jobs, interviews=interviews,
                            recruiters=User.query.filter_by(role='recruiter', is_active=True).order_by(User.first_name).all(),
-                           edit_user=User.query.get(edit_user_id) if edit_user_id else None,
+                           edit_user=db.session.get(User, edit_user_id) if edit_user_id else None,
                            total_candidates=User.query.filter_by(role='student').count(),
                            total_recruiters=User.query.filter_by(role='recruiter').count(),
                            active_jobs=Job.query.filter_by(is_open=True).count(),
@@ -862,7 +1010,7 @@ def admin_dashboard():
 
 
 def _admin_user_or_404(user_id):
-    return User.query.get_or_404(user_id)
+    return get_model_or_404(User, user_id)
 
 
 @main.route('/admin/users/save', methods=['POST'])
@@ -971,7 +1119,7 @@ def admin_delete_user(user_id):
 @main.route('/admin/applications/<int:application_id>/access', methods=['POST'])
 @role_required('admin')
 def admin_application_access(application_id):
-    application = Application.query.get_or_404(application_id)
+    application = get_model_or_404(Application, application_id)
     action = request.form.get('action', 'pending')
     application.interview_access = action if action in {'pending', 'granted', 'completed'} else 'pending'
     if action == 'reset':
@@ -990,7 +1138,7 @@ def admin_application_access(application_id):
 @main.route('/admin/applications/<int:application_id>/reassign', methods=['POST'])
 @role_required('admin')
 def admin_reassign_application(application_id):
-    application = Application.query.get_or_404(application_id)
+    application = get_model_or_404(Application, application_id)
     job_id = request.form.get('job_id', type=int)
     recruiter_id = request.form.get('recruiter_id', type=int)
     if job_id is None or recruiter_id is None:
@@ -1014,7 +1162,7 @@ def admin_reassign_application(application_id):
 @main.route('/admin/jobs/<int:job_id>/action', methods=['POST'])
 @role_required('admin')
 def admin_job_action(job_id):
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     action = request.form.get('action')
     if action == 'toggle':
         job.is_open = not job.is_open
@@ -1133,13 +1281,13 @@ def toggle_saved_job(job_id):
 @main.route('/student/job/<int:job_id>')
 @role_required('student')
 def student_job_detail(job_id):
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     return render_template('student_job_detail.html', job=job)
 
 @main.route('/student/apply/<int:job_id>', methods=['GET', 'POST'])
 @role_required('student')
 def student_apply(job_id):
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     if not job.is_open:
         flash('This job is no longer accepting applications.', 'warning')
         return redirect(url_for('main.student_job_detail', job_id=job.id))
@@ -1178,7 +1326,7 @@ def student_apply(job_id):
 
         match, ai_score = evaluate_cv(resume_text, job.description)
         if not match:
-            flash(f'Your profile is not a strong match yet. AI score: {ai_score:.2f}', 'warning')
+            flash(f'Your profile is not a strong match yet. Resume match score: {ai_score:.2f}', 'warning')
 
         application = Application(
             user_id=g.user.id,
@@ -1200,10 +1348,10 @@ def student_apply(job_id):
             'status': application.status,
             'ai_score': float(ai_score),
             'cover_note': cover_note,
-            'feedback': [{'score': round(float(ai_score), 2), 'question': 'AI resume screening', 'response': 'Automated screening result'}]
+            'match_source': 'resume_similarity',
         })
 
-        flash('Application submitted successfully! Your recruiter can now view the AI match score.', 'success')
+        flash('Application submitted successfully! Your recruiter can now view the resume match score.', 'success')
         return redirect(url_for('main.student_applications'))
 
     return render_template('student_apply.html', job=job)
@@ -1371,7 +1519,7 @@ def student_feedback():
 @main.route('/student/feedback/<int:feedback_id>', methods=['GET', 'POST'])
 @role_required('student')
 def student_feedback_ticket(feedback_id):
-    ticket = FeedbackTicket.query.get_or_404(feedback_id)
+    ticket = get_model_or_404(FeedbackTicket, feedback_id)
     if ticket.user_id != g.user.id:
         abort(404)
     if request.method == 'POST':
@@ -1395,7 +1543,7 @@ def student_feedback_ticket(feedback_id):
 @main.route('/feedback/<int:feedback_id>/attachment')
 @role_required('student', 'recruiter', 'admin')
 def feedback_attachment(feedback_id):
-    ticket = FeedbackTicket.query.get_or_404(feedback_id)
+    ticket = get_model_or_404(FeedbackTicket, feedback_id)
     if g.user.role == 'student':
         if ticket.user_id != g.user.id:
             abort(404)
@@ -1435,7 +1583,7 @@ def staff_feedback():
 @main.route('/staff/feedback/<int:feedback_id>')
 @role_required('admin', 'recruiter')
 def staff_feedback_ticket(feedback_id):
-    ticket = FeedbackTicket.query.get_or_404(feedback_id)
+    ticket = get_model_or_404(FeedbackTicket, feedback_id)
     if not _feedback_staff_can_access(ticket):
         abort(404)
     staff = (User.query.filter(User.role.in_({'admin', 'recruiter'}), User.is_active.is_(True))
@@ -1446,7 +1594,7 @@ def staff_feedback_ticket(feedback_id):
 @main.route('/staff/feedback/<int:feedback_id>/update', methods=['POST'])
 @role_required('admin', 'recruiter')
 def update_feedback_ticket(feedback_id):
-    ticket = FeedbackTicket.query.get_or_404(feedback_id)
+    ticket = get_model_or_404(FeedbackTicket, feedback_id)
     if not _feedback_staff_can_access(ticket):
         abort(404)
     action = request.form.get('action', '').strip()
@@ -1565,7 +1713,7 @@ def update_feedback_settings():
 @main.route('/student/application/<int:application_id>')
 @role_required('student')
 def student_application_detail(application_id):
-    application = Application.query.get_or_404(application_id)
+    application = get_model_or_404(Application, application_id)
     if application.user_id != g.user.id:
         abort(403)
     application_data = mongo_safe_find_one({'application_id': str(application_id)})
@@ -1582,7 +1730,7 @@ def student_application_detail(application_id):
 @main.route('/student/application/<int:application_id>/withdraw', methods=['POST'])
 @role_required('student')
 def student_withdraw_application(application_id):
-    application = Application.query.get_or_404(application_id)
+    application = get_model_or_404(Application, application_id)
     if application.user_id != g.user.id:
         abort(403)
     if application.status not in {'Rejected', 'Offered', 'Withdrawn'}:
@@ -1593,7 +1741,7 @@ def student_withdraw_application(application_id):
 
 
 def _recruiter_application_or_404(application_id):
-    application = Application.query.get_or_404(application_id)
+    application = get_model_or_404(Application, application_id)
     if application.job.user_id != g.user.id:
         abort(403)
     return application
@@ -1673,7 +1821,7 @@ def recruiter_applications(forced_job_id=None):
 @main.route('/recruiter/applications/<int:job_id>')
 @role_required('recruiter')
 def recruiter_applications_job(job_id):
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     if job.user_id != g.user.id:
         abort(403)
     return recruiter_applications(forced_job_id=job.id)
@@ -1731,7 +1879,7 @@ def update_recruiter_application(application_id):
 @main.route('/student/application/<int:application_id>/resume')
 @role_required('student')
 def student_application_resume(application_id):
-    application = Application.query.get_or_404(application_id)
+    application = get_model_or_404(Application, application_id)
     if application.user_id != g.user.id or not application.submitted_resume:
         abort(404)
     resume = read_upload('cv', application.submitted_resume)
@@ -1744,7 +1892,7 @@ def student_application_resume(application_id):
 @main.route('/recruiter/screening/application/<int:application_id>/resume')
 @role_required('recruiter')
 def recruiter_application_resume(application_id):
-    application = Application.query.get_or_404(application_id)
+    application = get_model_or_404(Application, application_id)
     if application.job.user_id != g.user.id:
         abort(403)
     filename = application.submitted_resume or application.user.cv_file
@@ -1757,7 +1905,7 @@ def recruiter_application_resume(application_id):
 @main.route('/student/interview/<int:application_id>', methods=['GET', 'POST'])
 @role_required('student')
 def student_interview(application_id):
-    application = Application.query.get_or_404(application_id)
+    application = get_model_or_404(Application, application_id)
     if application.user_id != g.user.id:
         abort(403)
 
@@ -1778,6 +1926,13 @@ def student_interview(application_id):
     )
 
     if interview is None:
+        if not current_app.config.get('API_TOKEN'):
+            flash(
+                'AI interview generation is not configured. Contact the recruiter '
+                'to arrange a manual interview.',
+                'warning',
+            )
+            return redirect(url_for('main.student_application_detail', application_id=application.id))
         resume_text = ''
         resume_content = read_upload('cv', application.submitted_resume) if application.submitted_resume else None
         if resume_content is not None:
@@ -1794,13 +1949,12 @@ def student_interview(application_id):
                 if q and q.endswith('?'):
                     cleaned_questions.append(q)
         if len(cleaned_questions) < 5:
-            cleaned_questions = [
-                'Describe a project where you solved a meaningful technical challenge and how you validated the outcome.',
-                'How do you prioritize trade-offs between fast delivery, quality, and maintainability in a production environment?',
-                'Tell us about a time you collaborated with cross-functional stakeholders to deliver a result.',
-                'What technical skills from this role have you used most recently, and how did they impact your work?',
-                'What would you do if a production issue appeared after deployment and the root cause was not immediately clear?'
-            ]
+            flash(
+                'AI interview question generation is unavailable. Contact the recruiter '
+                'to arrange a manual interview.',
+                'warning',
+            )
+            return redirect(url_for('main.student_application_detail', application_id=application.id))
         question_set = InterviewQuestionSet(job_id=application.job_id, questions=json.dumps(cleaned_questions[:8]), is_active=False)
         db.session.add(question_set)
         db.session.commit()
@@ -1921,8 +2075,22 @@ def student_interview(application_id):
             json.dumps(transcript, ensure_ascii=False), evaluation_context,
             config.get('criteria', ''),
         )
+        numeric_scores = [
+            score for score in scores.values()
+            if isinstance(score, (int, float))
+        ]
+        overall_score = (
+            round(sum(numeric_scores) / len(numeric_scores), 1)
+            if numeric_scores else None
+        )
         if report is None:
-            average = round((sum(scores.values()) / len(scores)) * 10) if scores else 0
+            average = round((sum(numeric_scores) / len(numeric_scores)) * 10) if numeric_scores else None
+            recommendation = (
+                'Strongly Recommended' if average is not None and average >= 80
+                else 'Recommended' if average is not None and average >= 65
+                else 'Not Recommended' if average is not None
+                else 'Manual Review Required'
+            )
             report = {
                 'overall_score': average,
                 'technical_knowledge': average,
@@ -1931,16 +2099,23 @@ def student_interview(application_id):
                 'confidence': average,
                 'job_compatibility': average,
                 'strengths': [],
-                'weaknesses': ['AI evaluation service was unavailable; manual review is recommended.'],
-                'summary': 'Provisional score based on per-answer evaluations. Detailed AI evaluation could not be completed.',
-                'recommendation': 'Strongly Recommended' if average >= 80 else 'Recommended' if average >= 65 else 'Not Recommended',
-                'source': 'provisional',
+                'weaknesses': (
+                    ['AI evaluation service was unavailable; manual review is recommended.']
+                    if numeric_scores else []
+                ),
+                'summary': (
+                    'Provisional score based on per-answer AI evaluations; detailed AI evaluation was unavailable.'
+                    if numeric_scores else
+                    'No automated score was generated. A recruiter must review the interview manually.'
+                ),
+                'recommendation': recommendation,
+                'source': 'provisional' if numeric_scores else 'unavailable',
             }
         interview.evaluation_report = json.dumps(report)
         interview.recommendation = report['recommendation']
         interview.ai_scores = json.dumps(scores)
         interview.responses = json.dumps(responses)
-        interview.overall_score = round(sum(scores.values()) / len(scores), 1) if scores else 0
+        interview.overall_score = overall_score
         interview.status = 'Completed'
         interview.completed_at = datetime.utcnow()
         interview.updated_at = datetime.utcnow()
@@ -1955,10 +2130,16 @@ def student_interview(application_id):
             'responses': responses,
             'scores': scores,
             'ai_feedback': evaluation_data,
-            'overall_score': round(sum(scores.values()) / len(scores), 1) if scores else 0,
+            'overall_score': overall_score,
             'evaluation_report': report,
         })
-        flash('AI interview completed successfully. Your recruiter can now review the score and transcript.', 'success')
+        if report['source'] == 'unavailable':
+            flash(
+                'Interview saved. AI evaluation is unavailable; a recruiter must review it manually.',
+                'warning',
+            )
+        else:
+            flash('AI interview completed successfully. Your recruiter can now review the score and transcript.', 'success')
         return redirect(url_for('main.student_interview', application_id=application.id, interview_id=interview.id))
 
     questions = _interview_questions(interview)
@@ -2068,7 +2249,7 @@ def my_jobs():
 @main.route('/edit_job/<int:job_id>', methods=['GET', 'POST'])
 @role_required('recruiter')
 def edit_job(job_id):
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     if job.user_id != g.user.id:
         abort(403)
 
@@ -2105,7 +2286,7 @@ def edit_job(job_id):
 @main.route('/delete_job/<int:job_id>', methods=['POST'])
 @role_required('recruiter')
 def delete_job(job_id):
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     if job.user_id != g.user.id:
         abort(403)
 
@@ -2220,14 +2401,33 @@ def job_detail(job_id):
         flash('You need to sign in first.', 'danger')
         return redirect(url_for('main.auth'))
 
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     job.description = markdown(job.description)
     return render_template('job_detail.html', job=job)
+
+
+def _submit_application_without_ai_interview(job, resume_filename, similarity_score):
+    application = Application(
+        user_id=g.user.id,
+        job_id=job.id,
+        submitted_resume=resume_filename,
+        ai_score=float(similarity_score),
+        message=str(similarity_score),
+        status='Applied',
+        status_history=json.dumps([{
+            'status': 'Applied',
+            'timestamp': datetime.utcnow().isoformat(),
+        }]),
+    )
+    db.session.add(application)
+    db.session.commit()
+    return application
+
 
 @main.route('/apply/<int:job_id>', methods=['GET'])
 @role_required('student')
 def apply(job_id):
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     if not job.is_open:
         flash('This job is no longer accepting applications.', 'warning')
         return redirect(url_for('main.job_detail', job_id=job.id))
@@ -2261,10 +2461,27 @@ def apply(job_id):
 
     match, similarity_score = evaluate_cv(text, job.description)
     if not match:
-        flash(f'Your CV does not match the job requirements. Similarity score: {similarity_score:.2f}', 'error')
+        flash(f'Your CV does not meet the current match threshold. Resume match score: {similarity_score:.2f}', 'warning')
         return redirect(url_for('main.job_detail', job_id=job_id))
 
+    if not current_app.config.get('API_TOKEN'):
+        _submit_application_without_ai_interview(job, g.user.cv_file, similarity_score)
+        flash(
+            'Application submitted. AI interview generation is not configured; '
+            'the recruiter can review your application manually.',
+            'warning',
+        )
+        return redirect(url_for('main.student_applications'))
+
     questions = generate_interview_questions(text, job.description)
+    if len([item for item in questions if isinstance(item, str) and item.strip().endswith('?')]) < 5:
+        _submit_application_without_ai_interview(job, g.user.cv_file, similarity_score)
+        flash(
+            'Application submitted. AI interview generation is unavailable; '
+            'the recruiter can review your application manually.',
+            'warning',
+        )
+        return redirect(url_for('main.student_applications'))
     session['questions'] = questions
     session['current_question'] = 0
     session['responses'] = {}
@@ -2308,7 +2525,7 @@ def generate_feedbacks():
     responses = session.get('responses', {})
     questions = session.get('questions', [])
     job_id = session.get('job_id')
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     if not job.is_open:
         flash('This job is no longer accepting applications.', 'warning')
         return redirect(url_for('main.student_jobs'))
@@ -2374,14 +2591,14 @@ def view_applications():
 @main.route('/view_candidates/<int:job_id>')
 @role_required('recruiter')
 def view_candidates(job_id):
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     if job.user_id != g.user.id:
         abort(403)
 
     applications = Application.query.filter_by(job_id=job_id).all()
     candidates = []
     for app in applications:
-        user = User.query.get(app.user_id)
+        user = db.session.get(User, app.user_id)
         candidates.append({
             'application_id': app.id,
             'name': f"{user.first_name} {user.last_name}",
@@ -2396,8 +2613,8 @@ def view_candidates(job_id):
 @main.route('/view_interview/<int:application_id>')
 @role_required('recruiter')
 def view_interview(application_id):
-    application = Application.query.get_or_404(application_id)
-    job = Job.query.get(application.job_id)
+    application = get_model_or_404(Application, application_id)
+    job = db.session.get(Job, application.job_id)
     if job.user_id != g.user.id:
         abort(403)
 
@@ -2414,8 +2631,8 @@ def view_interview(application_id):
 @main.route('/accept_application/<int:application_id>', methods=['POST'])
 @role_required('recruiter')
 def accept_application(application_id):
-    application = Application.query.get_or_404(application_id)
-    job = Job.query.get(application.job_id)
+    application = get_model_or_404(Application, application_id)
+    job = db.session.get(Job, application.job_id)
     if job.user_id != g.user.id:
         abort(403)
 
@@ -2427,8 +2644,8 @@ def accept_application(application_id):
 @main.route('/reject_application/<int:application_id>', methods=['POST'])
 @role_required('recruiter')
 def reject_application(application_id):
-    application = Application.query.get_or_404(application_id)
-    job = Job.query.get(application.job_id)
+    application = get_model_or_404(Application, application_id)
+    job = db.session.get(Job, application.job_id)
     if job.user_id != g.user.id:
         abort(403)
 
@@ -2568,7 +2785,7 @@ def compare_interview_results():
 @main.route('/recruiter/interviews/<int:interview_id>/report')
 @role_required('recruiter', 'hiring_manager', 'admin')
 def recruiter_interview_report(interview_id):
-    interview = Interview.query.get_or_404(interview_id)
+    interview = get_model_or_404(Interview, interview_id)
     if not _interview_visible_to_user(interview):
         abort(403)
     if interview.status != 'Completed':
@@ -2597,7 +2814,7 @@ def recruiter_interview_report(interview_id):
 @main.route('/recruiter/interviews/<int:interview_id>/decision', methods=['POST'])
 @role_required('recruiter')
 def update_interview_recommendation(interview_id):
-    interview = Interview.query.get_or_404(interview_id)
+    interview = get_model_or_404(Interview, interview_id)
     if not _interview_owner(interview):
         abort(403)
     if interview.status != 'Completed' or interview.question_set_id is None:
@@ -2629,7 +2846,7 @@ def update_interview_recommendation(interview_id):
 @main.route('/recruiter/interviews/<int:interview_id>/report.pdf')
 @role_required('recruiter', 'hiring_manager', 'admin')
 def download_interview_report(interview_id):
-    interview = Interview.query.get_or_404(interview_id)
+    interview = get_model_or_404(Interview, interview_id)
     if not _interview_visible_to_user(interview):
         abort(403)
     if interview.status != 'Completed':
@@ -2817,7 +3034,7 @@ def _create_scheduled_interview(application, job, payload, question_set=None):
 @main.route('/recruiter/interviews/schedule/create', methods=['POST'])
 @role_required('recruiter')
 def create_scheduled_interview():
-    application = Application.query.get_or_404(request.form.get('application_id', type=int))
+    application = get_model_or_404(Application, request.form.get('application_id', type=int))
     if application.job.user_id != g.user.id:
         abort(403)
     question_set = None
@@ -2844,7 +3061,7 @@ def create_scheduled_interview():
 @main.route('/recruiter/interviews/<int:job_id>')
 @role_required('recruiter')
 def recruiter_interviews_job(job_id):
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     if job.user_id != g.user.id:
         abort(403)
     if not _is_tech_job(job):
@@ -2952,7 +3169,7 @@ def start_ai_interview(job_id, application_id):
 @main.route('/recruiter/interviews/<int:job_id>/generate', methods=['POST'])
 @role_required('recruiter')
 def generate_ai_interview_questions(job_id):
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     if job.user_id != g.user.id:
         abort(403)
     if not _is_tech_job(job):
@@ -2976,7 +3193,7 @@ def generate_ai_interview_questions(job_id):
 @main.route('/recruiter/interviews/<int:job_id>/save', methods=['POST'])
 @role_required('recruiter')
 def save_ai_interview_questions(job_id):
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     if job.user_id != g.user.id:
         abort(403)
     if not _is_tech_job(job):
@@ -3004,7 +3221,7 @@ def save_ai_interview_questions(job_id):
 @main.route('/recruiter/interviews/<int:job_id>/invite', methods=['POST'])
 @role_required('recruiter')
 def invite_ai_interviews(job_id):
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     if job.user_id != g.user.id:
         abort(403)
     question_set = InterviewQuestionSet.query.filter_by(job_id=job.id, is_active=True).order_by(InterviewQuestionSet.created_at.desc()).first()
@@ -3160,10 +3377,10 @@ def create_interview_api():
         application_id, interviewer_id, scheduled_at, duration = _parse_interview_payload(request.get_json(silent=True) or {})
     except ValueError as error:
         return jsonify({'error': str(error)}), 400
-    application = Application.query.get_or_404(application_id)
+    application = get_model_or_404(Application, application_id)
     if application.job.user_id != g.user.id:
         return jsonify({'error': 'You can only schedule interviews for your own jobs.'}), 403
-    interviewer = User.query.get(interviewer_id)
+    interviewer = db.session.get(User, interviewer_id)
     if interviewer is None or interviewer.company_name != g.user.company_name:
         return jsonify({'error': 'Interviewer is not available for this organization.'}), 403
     interview = Interview(application=application, interviewer=interviewer, scheduled_at=scheduled_at, duration_minutes=duration, interview_type=request.json['interview_type'], interview_round=request.json['interview_round'], meeting_link=request.json.get('meeting_link', '').strip(), notes=request.json.get('notes', '').strip(), notes_visible=bool(request.json.get('notes_visible', False)))
@@ -3176,7 +3393,7 @@ def create_interview_api():
 @main.route('/api/interviews/<int:interview_id>', methods=['PATCH'])
 @api_role_required('recruiter')
 def update_interview_api(interview_id):
-    interview = Interview.query.get_or_404(interview_id)
+    interview = get_model_or_404(Interview, interview_id)
     if not _interview_owner(interview):
         return jsonify({'error': 'You do not have permission to update this interview.'}), 403
     payload = request.get_json(silent=True) or {}
@@ -3190,7 +3407,7 @@ def update_interview_api(interview_id):
             _, interviewer_id, scheduled_at, duration = _parse_interview_payload(merged, interview)
         except ValueError as error:
             return jsonify({'error': str(error)}), 400
-        interviewer = User.query.get(interviewer_id)
+        interviewer = db.session.get(User, interviewer_id)
         if interviewer is None or interviewer.company_name != g.user.company_name:
             return jsonify({'error': 'Interviewer is not available for this organization.'}), 403
         interview.interviewer_id, interview.scheduled_at, interview.duration_minutes = interviewer_id, scheduled_at, duration
@@ -3212,7 +3429,7 @@ def cancel_interview_api(interview_id):
 @main.route('/api/interviews/<int:interview_id>/feedback', methods=['POST'])
 @api_role_required('recruiter')
 def interview_feedback_api(interview_id):
-    interview = Interview.query.get_or_404(interview_id)
+    interview = get_model_or_404(Interview, interview_id)
     if not _interview_owner(interview):
         return jsonify({'error': 'You do not have permission to add feedback.'}), 403
     payload = request.get_json(silent=True) or {}
@@ -3240,7 +3457,7 @@ def interview_feedback_api(interview_id):
 @main.route('/api/interviews/<int:interview_id>/candidate')
 @api_role_required('recruiter')
 def interview_candidate_api(interview_id):
-    interview = Interview.query.get_or_404(interview_id)
+    interview = get_model_or_404(Interview, interview_id)
     if not _interview_owner(interview):
         return jsonify({'error': 'You do not have permission to view this candidate.'}), 403
     candidate = interview.application.user
@@ -3309,7 +3526,7 @@ def analyze_resume():
 @main.route('/get_job_data/<int:job_id>')
 @role_required('recruiter')
 def get_job_data(job_id):
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     if job.user_id != g.user.id:
         abort(403)
 
@@ -3319,7 +3536,7 @@ def get_job_data(job_id):
     questions_responses = []
 
     for app in applications:
-        candidate = User.query.get(app.user_id)
+        candidate = db.session.get(User, app.user_id)
         feedback_data = mongo_safe_find_one({'application_id': str(app.id)})
         if feedback_data is None:
             feedback_data = {'feedback': []}
@@ -3358,7 +3575,7 @@ def get_job_data(job_id):
 
     # Add similarity score for top 3 candidates
     for candidate in top_candidates:
-        app = Application.query.get(candidate['app_id'])
+        app = db.session.get(Application, candidate['app_id'])
         try:
             similarity_score = float(app.message)
         except ValueError:
@@ -3382,7 +3599,7 @@ def get_job_data(job_id):
 @main.route('/recruiter/screening/application/<int:application_id>/shortlist', methods=['POST'])
 @role_required('recruiter')
 def shortlist_application(application_id):
-    application = Application.query.get_or_404(application_id)
+    application = get_model_or_404(Application, application_id)
     if application.job.user_id != g.user.id:
         abort(403)
     _set_application_status(application, 'Under Review')
@@ -3394,7 +3611,7 @@ def shortlist_application(application_id):
 @main.route('/recruiter/screening/<int:job_id>/compare')
 @role_required('recruiter')
 def compare_resumes(job_id):
-    job = Job.query.get_or_404(job_id)
+    job = get_model_or_404(Job, job_id)
     if job.user_id != g.user.id:
         abort(403)
     raw_ids = request.args.getlist('application_ids')

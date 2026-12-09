@@ -42,7 +42,19 @@ To set up the RucRut application locally, follow these steps:
    cd SmartRecruit_LLM
    ```
 
-2. **Install required packages**:
+2. **Create an isolated Python environment and install dependencies**:
+   ```bash
+   python -m venv .venv
+   ```
+   On Windows PowerShell, activate it with:
+   ```powershell
+   .\.venv\Scripts\Activate.ps1
+   ```
+   On macOS or Linux:
+   ```bash
+   source .venv/bin/activate
+   ```
+   Then install the pinned project dependencies:
    ```bash
    pip install -r requirements.txt
    ```
@@ -54,8 +66,12 @@ To set up the RucRut application locally, follow these steps:
    - `MONGO_URI` is optional locally. To connect MongoDB, set it to your actual
      MongoDB connection URI and set `MONGO_DB_NAME` to the database name. Do not
      use the sample/example URI as credentials.
-   - To use PostgreSQL instead, set `DATABASE_URL` to your PostgreSQL DSN, for
-     example `postgresql://user:password@host/database?sslmode=require`.
+   - To use Neon, set `DATABASE_URL` in the ignored `.env` file to the DSN
+     supplied by Neon, using the `postgresql+psycopg` driver and TLS:
+     `postgresql+psycopg://USER:PASSWORD@HOST/DATABASE?sslmode=require`.
+     SQLAlchemy uses a 10-second connection timeout, pre-ping, and a bounded
+     connection pool for PostgreSQL. Do not copy the placeholder values into
+     `.env`; keep the real DSN out of Git and logs.
    - Configure secrets and optional services (SMTP, S3, Hugging Face) only with
      real credentials in your ignored `.env`; do not commit that file.
 
@@ -64,7 +80,9 @@ To set up the RucRut application locally, follow these steps:
    python run.py
    ```
    The application will be available on `http://localhost:5000`.
-   Check its relational DB connection at `http://localhost:5000/healthz`.
+   Check component status at `http://localhost:5000/health` and the SQL
+   database at `http://localhost:5000/health/db`. `/healthz` remains available
+   as the readiness check.
 
 The app preserves the existing additive schema checks on startup. Flask-Migrate
 now records a non-destructive baseline; the first upgrade creates only missing
@@ -87,9 +105,36 @@ temporary collection that is removed afterward. Connection strings and
 credentials are never included in the report. MongoDB is optional in local
 development but required when `APP_ENV=production`.
 
+Run `python scripts\integration_healthcheck.py` to check configured SQL,
+PostgreSQL/Neon, MongoDB, AI, and SMTP integrations separately. The AI check
+makes a minimal inference request only when `API_TOKEN` is configured. The
+SMTP check validates connection/TLS/authentication but never sends an email.
+Unconfigured optional integrations are reported as `NOT_CONFIGURED`.
+
 For local development, sessions use Flask's signed secure-cookie backend by
 default. Set `SESSION_TYPE=redis` only if you configure a shared Redis service.
 Production deployments should always set a strong `SECRET_KEY`.
+
+### Optional external integrations
+
+- **MongoDB:** `MONGO_URI` and `MONGO_DB_NAME` configure the document store.
+  MongoDB is optional in local development and required by the current
+  production configuration. The health endpoint reports its status separately
+  from SQL.
+- **Hugging Face AI:** `API_TOKEN` and `API_URL` configure AI interview
+  question generation and evaluation. Without a real token, external AI
+  evaluation is reported as unavailable; no AI score is fabricated. The local
+  resume/job similarity feature remains a separate lexical matcher.
+- **SMTP:** Set `MAIL_SERVER`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`,
+  and `MAIL_DEFAULT_SENDER` (or the legacy `MAIL_FROM`). Choose exactly one
+  secure transport: `MAIL_USE_TLS=true` for STARTTLS or `MAIL_USE_SSL=true`
+  for implicit TLS (port 465 by default; STARTTLS uses port 587 by default).
+  Email-dependent actions remain in-app when SMTP is not configured; the app
+  does not claim delivery when sending fails.
+- **Neon connectivity:** A local SQLite health result is not evidence that
+  Neon is reachable. Run `python scripts\database_healthcheck.py` only after
+  setting the actual Neon DSN in `.env`; it probes SQL with `SELECT 1` and
+  temporary read/write operations without printing the DSN.
 
 ### Account and candidate features
 
@@ -105,6 +150,12 @@ Run the focused Flask test suite with:
 
 ```bash
 python -m unittest discover -s tests -v
+```
+
+Check dependency consistency in the activated project virtual environment:
+
+```bash
+python -m pip check
 ```
 
 Run the browser end-to-end suite with:

@@ -50,7 +50,7 @@
       <select name="sort" aria-label="Sort applications">
         <option value="date" {% if selected_sort == 'date' %}selected{% endif %}>Newest applied</option>
         <option value="status" {% if selected_sort == 'status' %}selected{% endif %}>Status</option>
-        <option value="score" {% if selected_sort == 'score' %}selected{% endif %}>AI match score</option>
+        <option value="score" {% if selected_sort == 'score' %}selected{% endif %}>Resume match score</option>
       </select>
       <button type="submit">Apply</button>
     </form>
@@ -71,7 +71,7 @@
         <div class="meta-item"><strong>Location</strong>{{ application.job.location }}</div>
         <div class="meta-item"><strong>Job type</strong>{{ application.job.job_type or 'Full-time' }}</div>
         <div class="meta-item"><strong>Applied</strong>{{ application.timestamp.strftime('%b %d, %Y') if application.timestamp else 'N/A' }}</div>
-        <div class="meta-item"><strong>AI match</strong><span class="score">{{ '%.0f'|format(application.ai_score) if application.ai_score is not none else 'N/A' }}%</span></div>
+        <div class="meta-item"><strong>Resume match</strong><span class="score">{{ '%.0f'|format(application.ai_score) if application.ai_score is not none else 'N/A' }}%</span></div>
       </div>
       <div class="pipeline" aria-label="Application status pipeline"><span class="active">Applied</span><span class="{% if display_status in ['Under Review', 'Interview', 'Offered'] %}active{% endif %}">Screened</span><span class="{% if display_status in ['Interview', 'Offered'] %}active{% endif %}">Interview</span><span class="{% if display_status == 'Offered' %}active{% endif %}">Result</span></div>
       <div class="card-actions">

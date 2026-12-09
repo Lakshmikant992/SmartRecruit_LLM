@@ -6,6 +6,7 @@ from datetime import datetime
 from io import BytesIO
 from unittest.mock import patch
 
+from flask import current_app
 from sqlalchemy.exc import IntegrityError
 
 
@@ -96,6 +97,28 @@ class ApplicationBaselineTests(unittest.TestCase):
         self.assertEqual(response.get_json()['status'], 'ok')
         self.assertEqual(response.get_json()['checks']['database'], 'ok')
         self.assertEqual(response.get_json()['checks']['object_storage'], 'ok')
+        components = response.get_json()['components']
+        self.assertEqual(components['sql_database']['status'], 'HEALTHY')
+        self.assertEqual(components['mongodb']['status'], 'NOT_CONFIGURED')
+        self.assertEqual(components['ai']['status'], 'NOT_CONFIGURED')
+        self.assertEqual(components['smtp']['status'], 'NOT_CONFIGURED')
+        self.assertEqual(self.app.test_client().get('/health/db').get_json()['status'], 'HEALTHY')
+
+    @patch('app.utils.requests.post')
+    def test_interview_response_has_no_fabricated_score_without_ai_token(self, post):
+        from app.utils import evaluate_interview_response
+
+        with self.app.app_context():
+            current_app.config['API_TOKEN'] = ''
+            result = evaluate_interview_response(
+                'Describe a relevant project.',
+                'I built a production API with Python.',
+                'Python API development',
+            )
+
+        self.assertIsNone(result['score'])
+        self.assertEqual(result['source'], 'unavailable')
+        post.assert_not_called()
 
     def test_sqlite_enforces_model_foreign_keys(self):
         with self.app.app_context():
@@ -687,6 +710,7 @@ class ApplicationBaselineTests(unittest.TestCase):
         report = {
             'overall_score': 80,
             'recommendation': 'Recommended',
+            'source': 'AI',
         }
         with patch('app.routes.generate_interview_followup', return_value=None), \
                 patch('app.routes.evaluate_interview_response', return_value={'score': 8, 'feedback': 'Clear example.'}), \

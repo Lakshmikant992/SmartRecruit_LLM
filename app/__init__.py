@@ -11,6 +11,7 @@ from flask_migrate import Migrate  # type: ignore
 from flask_cors import CORS
 from pymongo import MongoClient
 from sqlalchemy import event, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 from werkzeug.middleware.proxy_fix import ProxyFix
 from .config import Config
@@ -232,6 +233,11 @@ def create_app():
         os.path.join(app.instance_path, app.config['FEEDBACK_UPLOAD_FOLDER'])
     )
     app.jinja_env.filters['from_json'] = json.loads
+    if app.config['MAIL_SERVER']:
+        if app.config['MAIL_USE_TLS'] and app.config['MAIL_USE_SSL']:
+            raise RuntimeError('Configure only one SMTP transport mode: MAIL_USE_TLS or MAIL_USE_SSL.')
+        if bool(app.config['MAIL_USERNAME']) != bool(app.config['MAIL_PASSWORD']):
+            raise RuntimeError('Configure both MAIL_USERNAME and MAIL_PASSWORD, or neither.')
 
     if os.environ.get('APP_ENV', 'development').lower() == 'production' and not os.environ.get('SECRET_KEY'):
         raise RuntimeError('SECRET_KEY must be configured when APP_ENV=production')
@@ -239,6 +245,12 @@ def create_app():
         missing = []
         if not os.environ.get('DATABASE_URL') or app.config['SQLALCHEMY_DATABASE_URI'].startswith('sqlite:'):
             missing.append('DATABASE_URL must point to a persistent PostgreSQL database')
+        else:
+            database_url = make_url(app.config['SQLALCHEMY_DATABASE_URI'])
+            if (database_url.host or '').lower().endswith('.neon.tech'):
+                ssl_mode = database_url.query.get('sslmode')
+                if ssl_mode not in {'require', 'verify-ca', 'verify-full'}:
+                    missing.append('Neon DATABASE_URL must require TLS with sslmode=require')
         if not app.config['MONGO_URI']:
             missing.append('MONGO_URI must be configured')
         if app.config['STORAGE_BACKEND'] != 's3' or not object_storage_configured():

@@ -39,7 +39,7 @@
     <input type="search" name="search" value="{{ request.args.get('search','') }}" placeholder="Search candidate" aria-label="Search candidate">
     <input type="date" name="date_from" value="{{ request.args.get('date_from','') }}" aria-label="Applications from">
     <input type="date" name="date_to" value="{{ request.args.get('date_to','') }}" aria-label="Applications to">
-    <input type="number" name="min_score" min="0" max="100" step="1" value="{{ request.args.get('min_score','') }}" placeholder="Min AI score %" aria-label="Minimum AI score">
+    <input type="number" name="min_score" min="0" max="100" step="1" value="{{ request.args.get('min_score','') }}" placeholder="Min resume match %" aria-label="Minimum resume match score">
     <select name="sort" aria-label="Sort applications"><option value="date" {% if selected_sort == 'date' %}selected{% endif %}>Newest applied</option><option value="score" {% if selected_sort == 'score' %}selected{% endif %}>Match score</option><option value="status" {% if selected_sort == 'status' %}selected{% endif %}>Status</option></select>
     <button type="submit">Apply filters</button>
   </form>

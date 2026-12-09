@@ -18,7 +18,7 @@
     <div class="detail-grid">
       <div class="metric"><strong>Applied</strong>{{ application.timestamp.strftime('%b %d, %Y at %H:%M') if application.timestamp else 'N/A' }}</div>
       <div class="metric"><strong>Job type</strong>{{ application.job.job_type or 'Full-time' }}</div>
-      <div class="metric"><strong>AI match score</strong>{{ '%.0f'|format(application.ai_score) if application.ai_score is not none else 'N/A' }}{% if application.ai_score is not none %}%{% endif %}</div>
+      <div class="metric"><strong>Resume match score</strong>{{ '%.0f'|format(application.ai_score) if application.ai_score is not none else 'N/A' }}{% if application.ai_score is not none %}%{% endif %}</div>
       <div class="metric"><strong>Resume submitted</strong>{% if application.submitted_resume %}<a href="{{ url_for('main.student_application_resume', application_id=application.id) }}">View submitted resume</a>{% else %}Not recorded{% endif %}</div>
     </div>
     {% if application.cover_note %}<h3>Cover note</h3><p class="description">{{ application.cover_note }}</p>{% endif %}

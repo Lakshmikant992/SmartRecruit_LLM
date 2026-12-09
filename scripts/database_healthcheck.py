@@ -22,6 +22,7 @@ from app.config import Config
 def check_sql_database() -> dict[str, object]:
     result: dict[str, object] = {
         "database_url_configured": bool(os.environ.get("DATABASE_URL")),
+        "status": "UNAVAILABLE",
         "driver": "unknown",
         "connection": "failed",
         "foreign_key_enforcement": "not_checked",
@@ -84,6 +85,15 @@ def check_sql_database() -> dict[str, object]:
         with engine.connect() as connection:
             connection.exec_driver_sql("SELECT 1").scalar_one()
         result["pool_reconnect_probe"] = "ok"
+        result["status"] = (
+        "HEALTHY"
+        if result["missing_tables"] == []
+        and result["missing_foreign_keys"] == []
+        and result["foreign_key_enforcement"] in {"enabled", "database_native"}
+        and result["read_write_probe"] == "ok"
+        and result["pool_reconnect_probe"] == "ok"
+        else "UNAVAILABLE"
+        )
     except Exception as exc:
         result["error_type"] = type(exc).__name__
         result["error"] = "Database check failed; connection details are suppressed."
@@ -99,6 +109,7 @@ def check_mongodb() -> dict[str, object]:
         "configured": bool(uri),
         "database_configured": bool(Config.MONGO_DB_NAME),
         "required": Config.APP_ENV == "production",
+        "status": "UNAVAILABLE" if uri else "NOT_CONFIGURED",
         "connection": "not_configured" if not uri else "failed",
         "read_write_probe": "not_run",
     }
@@ -122,6 +133,9 @@ def check_mongodb() -> dict[str, object]:
         found = collection.find_one({"_id": probe_id})
         deleted = collection.delete_one({"_id": probe_id}).deleted_count
         result["read_write_probe"] = "ok" if found and deleted == 1 else "failed"
+        result["status"] = (
+            "HEALTHY" if result["read_write_probe"] == "ok" else "UNAVAILABLE"
+        )
     except Exception as exc:
         result["error_type"] = type(exc).__name__
         result["error"] = "MongoDB check failed; connection details are suppressed."
@@ -130,6 +144,7 @@ def check_mongodb() -> dict[str, object]:
             try:
                 collection.drop()
             except Exception as exc:
+                result["status"] = "UNAVAILABLE"
                 result["cleanup"] = "failed"
                 result["cleanup_error_type"] = type(exc).__name__
         if client is not None:
@@ -155,9 +170,12 @@ def main() -> int:
         and sql["read_write_probe"] == "ok"
         and sql["pool_reconnect_probe"] == "ok"
     )
-    status = "failed" if not sql_ok or not mongo_ok else (
-        "partial" if not mongo["configured"] else "ok"
-    )
+    if not sql_ok or (mongo_required and not mongo_ok):
+        status = "UNAVAILABLE"
+    elif mongo["configured"] and not mongo_ok:
+        status = "DEGRADED"
+    else:
+        status = "HEALTHY"
     report = {
         "application": "SmartRecruit_LLM",
         "environment": Config.APP_ENV,
@@ -166,7 +184,7 @@ def main() -> int:
         "status": status,
     }
     print(json.dumps(report, indent=2))
-    return 0 if status in {"ok", "partial"} else 1
+    return 0 if status in {"HEALTHY", "DEGRADED"} else 1
 
 
 if __name__ == "__main__":
