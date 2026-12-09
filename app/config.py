@@ -19,6 +19,7 @@ class Config:
     APP_ENV = os.environ.get('APP_ENV', 'development').lower()
     SECRET_KEY = os.environ.get('SECRET_KEY', 'local-development-only-change-me')
     SQLALCHEMY_DATABASE_URI = database_url
+    SQLALCHEMY_ENGINE_OPTIONS = {'pool_pre_ping': True}
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     SESSION_TYPE = os.environ.get('SESSION_TYPE', 'secure_cookie')
     SESSION_USE_SIGNER = True

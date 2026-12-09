@@ -48,17 +48,35 @@ To set up the RucRut application locally, follow these steps:
    ```
 
 3. **Set up environment variables**:
-   - Ensure to configure your `.env` file with the necessary environment variables for the Flask application, MongoDB connection, and Hugging Face API credentials.
+   - Copy `.env.example` to `.env` (`Copy-Item .env.example .env` in Windows PowerShell).
+   - SQLite is the local relational database default. `DATABASE_URL` is read by
+     SQLAlchemy; the app creates `site.db` on startup.
+   - `MONGO_URI` is optional locally. To connect MongoDB, set it to your actual
+     MongoDB connection URI and set `MONGO_DB_NAME` to the database name. Do not
+     use the sample/example URI as credentials.
+   - To use PostgreSQL instead, set `DATABASE_URL` to your PostgreSQL DSN, for
+     example `postgresql://user:password@host/database?sslmode=require`.
+   - Configure secrets and optional services (SMTP, S3, Hugging Face) only with
+     real credentials in your ignored `.env`; do not commit that file.
 
 4. **Run the Flask application**:
    ```bash
    python run.py
    ```
    The application will be available on `http://localhost:5000`.
+   Check its relational DB connection at `http://localhost:5000/healthz`.
 
 The app creates missing tables and applies the existing additive schema checks on
 startup. This repository does not include Flask-Migrate revision files, so do not
 run `flask db upgrade` as a substitute for reviewed schema migrations.
+
+Run a safe database check from the project directory with
+`python scripts\database_healthcheck.py`. It checks SQL connectivity, required
+model tables, pooled reconnection, and a temporary-table read/write probe. If
+MongoDB is configured, it also pings the server and uses a uniquely named
+temporary collection that is removed afterward. Connection strings and
+credentials are never included in the report. MongoDB is optional in local
+development but required when `APP_ENV=production`.
 
 For local development, sessions use Flask's signed secure-cookie backend by
 default. Set `SESSION_TYPE=redis` only if you configure a shared Redis service.
