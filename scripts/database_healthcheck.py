@@ -14,7 +14,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from pymongo import MongoClient
 from sqlalchemy import inspect
 
-from app import db
+from app import _enable_sqlite_foreign_keys, db
 from app import models  # noqa: F401
 from app.config import Config
 
@@ -24,6 +24,8 @@ def check_sql_database() -> dict[str, object]:
         "database_url_configured": bool(os.environ.get("DATABASE_URL")),
         "driver": "unknown",
         "connection": "failed",
+        "foreign_key_enforcement": "not_checked",
+        "missing_foreign_keys": [],
         "missing_tables": [],
         "read_write_probe": "not_run",
         "pool_reconnect_probe": "not_run",
@@ -35,13 +37,41 @@ def check_sql_database() -> dict[str, object]:
     try:
         with app.app_context():
             engine = db.engine
+            _enable_sqlite_foreign_keys(engine)
         result["driver"] = engine.dialect.name
         with engine.connect() as connection:
             connection.exec_driver_sql("SELECT 1").scalar_one()
             result["connection"] = "ok"
+            if engine.dialect.name == "sqlite":
+                enabled = connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one()
+                result["foreign_key_enforcement"] = "enabled" if enabled == 1 else "disabled"
+            else:
+                result["foreign_key_enforcement"] = "database_native"
             existing = set(inspect(connection).get_table_names())
             expected = set(db.metadata.tables)
             result["missing_tables"] = sorted(expected - existing)
+            missing_foreign_keys = []
+            inspector = inspect(connection)
+            for table_name, table in db.metadata.tables.items():
+                if table_name not in existing:
+                    continue
+                actual = {
+                    (
+                        tuple(foreign_key.get("constrained_columns") or ()),
+                        foreign_key.get("referred_table"),
+                        tuple(foreign_key.get("referred_columns") or ()),
+                    )
+                    for foreign_key in inspector.get_foreign_keys(table_name)
+                }
+                for constraint in table.foreign_key_constraints:
+                    expected_foreign_key = (
+                        tuple(column.name for column in constraint.columns),
+                        constraint.elements[0].column.table.name,
+                        tuple(element.column.name for element in constraint.elements),
+                    )
+                    if expected_foreign_key not in actual:
+                        missing_foreign_keys.append((table_name, expected_foreign_key))
+            result["missing_foreign_keys"] = missing_foreign_keys
 
         probe_table = f"health_probe_{uuid.uuid4().hex}"
         with engine.begin() as connection:
@@ -120,6 +150,8 @@ def main() -> int:
     sql_ok = (
         sql["connection"] == "ok"
         and sql["missing_tables"] == []
+        and sql["missing_foreign_keys"] == []
+        and sql["foreign_key_enforcement"] in {"enabled", "database_native"}
         and sql["read_write_probe"] == "ok"
         and sql["pool_reconnect_probe"] == "ok"
     )

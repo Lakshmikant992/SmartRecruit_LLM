@@ -1,4 +1,4 @@
-from flask import Blueprint, render_template, redirect, url_for, flash, request, session, g, current_app, abort, jsonify, send_file
+from flask import Blueprint, render_template, redirect, url_for, flash, request, session, g, current_app, abort, jsonify, send_file, has_app_context
 from markdown import markdown
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
@@ -16,8 +16,9 @@ import logging
 import time
 import json
 import mimetypes
-from sqlalchemy import text
+from sqlalchemy import event, func, text
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session as SQLAlchemySession, joinedload
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 
 from . import db, applications_collection
@@ -51,7 +52,7 @@ FEEDBACK_CATEGORIES = {
 FEEDBACK_STATUSES = {'Submitted', 'Under Review', 'In Progress', 'Resolved'}
 FEEDBACK_ATTACHMENT_EXTENSIONS = {'pdf', 'png', 'jpg', 'jpeg', 'webp', 'txt'}
 
-JOB_JUNK_TERMS = {'ai', 'jbfvdgj jd'}
+JOB_JUNK_TERMS = {'jbfvdgj jd'}
 
 
 def _clean_job_value(value, fallback='Not specified'):
@@ -122,11 +123,21 @@ def _set_application_status(application, status):
     status = 'Offered' if status == 'Accepted' else status
     if status not in APPLICATION_STATUSES:
         return
+    if application.status == status:
+        return
     application.status = status
     history = _status_history(application)
     if not history or history[-1].get('status') != status:
         history.append({'status': status, 'timestamp': datetime.utcnow().isoformat()})
     application.status_history = json.dumps(history)
+    if application.user and application.user.email:
+        notification_key = application.id or id(application)
+        db.session().info.setdefault('application_status_notifications', {})[notification_key] = (
+            application.user.email,
+            f'Application status updated: {application.job.title}',
+            f'Your application for {application.job.title} is now {status}. '
+            'Sign in to SmartRecruit to view the latest details.',
+        )
 
 
 def _question_list(raw_questions):
@@ -430,6 +441,20 @@ def _send_feedback_email(address, subject, body):
         return False
 
 
+@event.listens_for(SQLAlchemySession, 'after_commit')
+def _send_application_status_notifications(sqlalchemy_session):
+    pending = sqlalchemy_session.info.pop('application_status_notifications', {})
+    if not has_app_context():
+        return
+    for address, subject, body in pending.values():
+        _send_feedback_email(address, subject, body)
+
+
+@event.listens_for(SQLAlchemySession, 'after_rollback')
+def _clear_application_status_notifications(sqlalchemy_session):
+    sqlalchemy_session.info.pop('application_status_notifications', None)
+
+
 def _notify_feedback_staff(ticket, update=False):
     recipients = set(User.query.filter_by(role='admin', is_active=True).with_entities(User.email).all())
     if ticket.application:
@@ -485,7 +510,12 @@ def _parse_interview_payload(payload, existing=None):
 def load_user():
     user_id = session.get('user_id')
     if user_id:
-        g.user = db.session.get(User, user_id)
+        user = db.session.get(User, user_id)
+        if user is None or not user.is_active:
+            session.clear()
+            g.user = None
+        else:
+            g.user = user
     else:
         g.user = None
 
@@ -510,6 +540,19 @@ def role_required(*allowed_roles):
                 if g.user.role == 'hiring_manager':
                     return redirect(url_for('main.hiring_manager_dashboard'))
                 return redirect(url_for('main.admin_dashboard'))
+            return func(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+def api_role_required(*allowed_roles):
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            if g.user is None:
+                return jsonify({'error': 'Authentication required.'}), 401
+            if g.user.role not in allowed_roles:
+                return jsonify({'error': 'You do not have permission to access this resource.'}), 403
             return func(*args, **kwargs)
         return wrapper
     return decorator
@@ -845,11 +888,15 @@ def admin_save_user():
     if existing:
         flash('Another account already uses this email.', 'danger')
         return redirect(url_for('main.admin_dashboard', section='users'))
-    new_password = request.form.get('password', '').strip()
+    new_password = request.form.get('password', '')
+    if not user_id and len(new_password) < 8:
+        flash('A new user password must be at least 8 characters.', 'danger')
+        return redirect(url_for('main.admin_dashboard', section='users'))
+    if new_password and len(new_password) < 8:
+        flash('Password must be at least 8 characters.', 'danger')
+        return redirect(url_for('main.admin_dashboard', section='users'))
     if new_password:
         user.password = generate_password_hash(new_password)
-    elif not user_id:
-        user.password = generate_password_hash('changeme')
     user.is_active = True
     if user.role != 'hiring_manager' and getattr(user, 'id', None):
         Job.query.filter_by(hiring_manager_id=user.id).update({'hiring_manager_id': None})
@@ -944,8 +991,18 @@ def admin_application_access(application_id):
 @role_required('admin')
 def admin_reassign_application(application_id):
     application = Application.query.get_or_404(application_id)
-    job = Job.query.get_or_404(int(request.form.get('job_id')))
-    recruiter = User.query.filter_by(id=int(request.form.get('recruiter_id')), role='recruiter').first_or_404()
+    job_id = request.form.get('job_id', type=int)
+    recruiter_id = request.form.get('recruiter_id', type=int)
+    if job_id is None or recruiter_id is None:
+        flash('Choose a job and its assigned recruiter.', 'danger')
+        return redirect(url_for('main.admin_dashboard', section='interviews'))
+    job = db.session.get(Job, job_id)
+    recruiter = User.query.filter_by(
+        id=recruiter_id, role='recruiter', is_active=True
+    ).first()
+    if job is None or recruiter is None or job.user_id != recruiter.id:
+        flash('Choose an active recruiter who owns the selected job.', 'danger')
+        return redirect(url_for('main.admin_dashboard', section='interviews'))
     application.job_id = job.id
     for interview in application.interviews:
         interview.interviewer_id = recruiter.id
@@ -1083,7 +1140,15 @@ def student_job_detail(job_id):
 @role_required('student')
 def student_apply(job_id):
     job = Job.query.get_or_404(job_id)
+    if not job.is_open:
+        flash('This job is no longer accepting applications.', 'warning')
+        return redirect(url_for('main.student_job_detail', job_id=job.id))
     if request.method == 'POST':
+        existing = Application.query.filter_by(user_id=g.user.id, job_id=job.id).first()
+        if existing:
+            flash('You have already applied for this job.', 'info')
+            return redirect(url_for('main.student_applications'))
+
         resume_file = request.files.get('resume')
         cover_note = request.form.get('cover_note', '').strip()
 
@@ -1114,11 +1179,6 @@ def student_apply(job_id):
         match, ai_score = evaluate_cv(resume_text, job.description)
         if not match:
             flash(f'Your profile is not a strong match yet. AI score: {ai_score:.2f}', 'warning')
-
-        existing = Application.query.filter_by(user_id=g.user.id, job_id=job.id).first()
-        if existing:
-            flash('You have already applied for this job.', 'info')
-            return redirect(url_for('main.student_applications'))
 
         application = Application(
             user_id=g.user.id,
@@ -1831,20 +1891,24 @@ def student_interview(application_id):
             f"Required skills: {config.get('skills', '')}",
             f"Qualifications: {config.get('qualifications', '')}",
         ))
+        resume_text = ''
+        if application.submitted_resume:
+            resume_content = read_upload('cv', application.submitted_resume)
+            if resume_content is not None:
+                try:
+                    resume_text = extract_resume_text(BytesIO(resume_content), application.submitted_resume)
+                except (OSError, ValueError) as error:
+                    logging.warning(
+                        'Could not read resume for application %s during interview scoring: %s',
+                        application.id,
+                        error,
+                    )
         scores = {}
         evaluation_data = {}
         for idx, question in enumerate(questions):
-            answer = existing_answers.get(str(idx), '').strip()
+            answer = responses.get(str(idx), '').strip()
             if not answer:
                 continue
-            resume_text = ''
-            if application.submitted_resume:
-                resume_content = read_upload('cv', application.submitted_resume)
-                if resume_content is not None:
-                    try:
-                        resume_text = extract_resume_text(BytesIO(resume_content), application.submitted_resume)
-                    except Exception:
-                        resume_text = ''
             result = evaluate_interview_response(question, answer, evaluation_context, resume_text)
             scores[str(idx)] = result['score']
             evaluation_data[str(idx)] = {'question': question, 'answer': answer, 'score': result['score'], 'feedback': result['feedback']}
@@ -1881,7 +1945,7 @@ def student_interview(application_id):
         interview.completed_at = datetime.utcnow()
         interview.updated_at = datetime.utcnow()
         application.interview_access = 'completed'
-        application.status = 'Under Review'
+        _set_application_status(application, 'Under Review')
         db.session.commit()
         mongo_safe_insert({
             'application_id': str(application.id),
@@ -1996,11 +2060,8 @@ def create_job():
     return render_template('create_job.html', hiring_managers=hiring_managers)
 
 @main.route('/my_jobs')
+@role_required('recruiter')
 def my_jobs():
-    if g.user is None:
-        flash('You need to sign in first.', 'danger')
-        return redirect(url_for('main.auth'))
-
     jobs = Job.query.filter_by(user_id=g.user.id).all()
     return render_template('my_jobs.html', jobs=jobs)
 
@@ -2164,12 +2225,12 @@ def job_detail(job_id):
     return render_template('job_detail.html', job=job)
 
 @main.route('/apply/<int:job_id>', methods=['GET'])
+@role_required('student')
 def apply(job_id):
-    if g.user is None:
-        flash('You need to sign in first.', 'danger')
-        return redirect(url_for('main.auth'))
-
     job = Job.query.get_or_404(job_id)
+    if not job.is_open:
+        flash('This job is no longer accepting applications.', 'warning')
+        return redirect(url_for('main.job_detail', job_id=job.id))
 
     existing_application_sqlite = Application.query.filter_by(user_id=g.user.id, job_id=job_id).first()
     existing_application_mongo = mongo_safe_find_one({
@@ -2213,11 +2274,8 @@ def apply(job_id):
     return redirect(url_for('main.interview_questions'))
 
 @main.route('/interview_questions', methods=['GET', 'POST'])
+@role_required('student')
 def interview_questions():
-    if g.user is None:
-        flash('You need to sign in first.', 'danger')
-        return redirect(url_for('main.auth'))
-
     questions = session.get('questions')
     current_question = session.get('current_question', 0)
     responses = session.get('responses', {})
@@ -2240,23 +2298,23 @@ def interview_questions():
         return redirect(url_for('main.review_responses'))
 
 @main.route('/review_responses')
+@role_required('student')
 def review_responses():
-    if g.user is None:
-        flash('You need to sign in first.', 'danger')
-        return redirect(url_for('main.auth'))
-
     return render_template('loading.html', next_url = url_for('main.generate_feedbacks'))
 
 @main.route('/generate_feedbacks')
+@role_required('student')
 def generate_feedbacks():
-    if g.user is None:
-        flash('You need to sign in first.', 'danger')
-        return redirect(url_for('main.auth'))
-
     responses = session.get('responses', {})
     questions = session.get('questions', [])
     job_id = session.get('job_id')
     job = Job.query.get_or_404(job_id)
+    if not job.is_open:
+        flash('This job is no longer accepting applications.', 'warning')
+        return redirect(url_for('main.student_jobs'))
+    if Application.query.filter_by(user_id=g.user.id, job_id=job.id).first():
+        flash('You have already applied for this job.', 'info')
+        return redirect(url_for('main.view_applications'))
     similarity_score = session.get('similarity_score')
 
     feedback_list = []
@@ -2275,9 +2333,10 @@ def generate_feedbacks():
     new_application = Application(
         user_id=g.user.id,
         job_id=job_id,
-        message=similarity_score,
+        message=str(similarity_score or ''),
         timestamp=datetime.utcnow(),
-        status='Pending'
+        status='Applied',
+        status_history=json.dumps([{'status': 'Applied', 'timestamp': datetime.utcnow().isoformat()}]),
     )
     db.session.add(new_application)
     db.session.commit()
@@ -2295,11 +2354,8 @@ def generate_feedbacks():
     return redirect(url_for('main.view_applications'))
 
 @main.route('/view_applications')
+@role_required('student')
 def view_applications():
-    if g.user is None:
-        flash('You need to sign in first.', 'danger')
-        return redirect(url_for('main.auth'))
-
     applications = (Application.query
                     .join(Job, Application.job_id == Job.id)
                     .filter(Application.user_id == g.user.id)
@@ -2316,11 +2372,8 @@ def view_applications():
     return render_template('view_applications.html', applications=applications_list)
 
 @main.route('/view_candidates/<int:job_id>')
+@role_required('recruiter')
 def view_candidates(job_id):
-    if g.user is None:
-        flash('You need to sign in first.', 'danger')
-        return redirect(url_for('main.auth'))
-
     job = Job.query.get_or_404(job_id)
     if job.user_id != g.user.id:
         abort(403)
@@ -2341,11 +2394,8 @@ def view_candidates(job_id):
     return render_template('view_candidates.html', candidates=candidates, job=job)
 
 @main.route('/view_interview/<int:application_id>')
+@role_required('recruiter')
 def view_interview(application_id):
-    if g.user is None:
-        flash('You need to sign in first.', 'danger')
-        return redirect(url_for('main.auth'))
-
     application = Application.query.get_or_404(application_id)
     job = Job.query.get(application.job_id)
     if job.user_id != g.user.id:
@@ -2362,11 +2412,8 @@ def view_interview(application_id):
     return render_template('view_interview.html', feedback_list=feedback_list, applicant=application.user, application_id=application_id)
 
 @main.route('/accept_application/<int:application_id>', methods=['POST'])
+@role_required('recruiter')
 def accept_application(application_id):
-    if g.user is None:
-        flash('You need to sign in first.', 'danger')
-        return redirect(url_for('main.auth'))
-
     application = Application.query.get_or_404(application_id)
     job = Job.query.get(application.job_id)
     if job.user_id != g.user.id:
@@ -2378,11 +2425,8 @@ def accept_application(application_id):
     return redirect(url_for('main.view_candidates', job_id=job.id))
 
 @main.route('/reject_application/<int:application_id>', methods=['POST'])
+@role_required('recruiter')
 def reject_application(application_id):
-    if g.user is None:
-        flash('You need to sign in first.', 'danger')
-        return redirect(url_for('main.auth'))
-
     application = Application.query.get_or_404(application_id)
     job = Job.query.get(application.job_id)
     if job.user_id != g.user.id:
@@ -2397,34 +2441,63 @@ def reject_application(application_id):
 @role_required('recruiter')
 def dashboard():
     jobs = Job.query.filter_by(user_id=g.user.id).order_by(Job.date_posted.desc()).all()
-    applications = (Application.query.join(Job).filter(Job.user_id == g.user.id)
-                    .order_by(Application.timestamp.desc()).all())
-    interviews = (Interview.query.join(Application).join(Job).filter(Job.user_id == g.user.id)
-                  .order_by(Interview.scheduled_at.desc()).all())
+    application_query = Application.query.join(Job).filter(Job.user_id == g.user.id)
+    interview_query = Interview.query.join(Application).join(Job).filter(Job.user_id == g.user.id)
     recruiter_stats = {
         'total_jobs': len(jobs),
-        'active_jobs': sum(1 for job in jobs if job.is_open),
-        'applications': len(applications),
-        'shortlisted': sum(1 for application in applications
-                           if application.status in {'Shortlisted', 'Next Round'}),
-        'interviews': sum(1 for interview in interviews
-                          if interview.status in {'Invited', 'Scheduled', 'Rescheduled', 'In Progress'}),
-        'hired': sum(1 for application in applications if application.status == 'Accepted'),
-        'rejected': sum(1 for application in applications if application.status == 'Rejected'),
+        'active_jobs': Job.query.filter_by(user_id=g.user.id, is_open=True).count(),
+        'applications': application_query.count(),
+        'shortlisted': application_query.filter(
+            Application.status.in_({'Shortlisted', 'Next Round'})
+        ).count(),
+        'interviews': interview_query.filter(
+            Interview.status.in_({'Invited', 'Scheduled', 'Rescheduled', 'In Progress'})
+        ).count(),
+        'hired': application_query.filter(Application.status == 'Accepted').count(),
+        'rejected': application_query.filter(Application.status == 'Rejected').count(),
     }
-    upcoming_interviews = [interview for interview in interviews
-                           if interview.status in {'Invited', 'Scheduled', 'Rescheduled'}][:5]
+    recent_applications = (application_query
+                           .options(joinedload(Application.user), joinedload(Application.job))
+                           .order_by(Application.timestamp.desc()).limit(6).all())
+    upcoming_interviews = (interview_query
+                           .filter(Interview.status.in_({'Invited', 'Scheduled', 'Rescheduled'}))
+                           .options(
+                               joinedload(Interview.application).joinedload(Application.user),
+                               joinedload(Interview.application).joinedload(Application.job),
+                           )
+                           .order_by(Interview.scheduled_at.desc()).limit(5).all())
     return render_template('dashboard.html', jobs=jobs, recruiter_stats=recruiter_stats,
-                           recent_applications=applications[:6], upcoming_interviews=upcoming_interviews)
+                           recent_applications=recent_applications, upcoming_interviews=upcoming_interviews)
 
 @main.route('/hiring-manager/dashboard')
 @role_required('hiring_manager')
 def hiring_manager_dashboard():
     jobs = Job.query.filter_by(hiring_manager_id=g.user.id).order_by(Job.title.asc()).all()
+    applications = (Application.query.join(Job)
+                    .filter(Job.hiring_manager_id == g.user.id)
+                    .options(joinedload(Application.user), joinedload(Application.job))
+                    .order_by(Application.timestamp.desc()).all())
     interviews = (Interview.query.join(Application).join(Job)
                   .filter(Job.hiring_manager_id == g.user.id, Interview.question_set_id.isnot(None))
+                  .options(
+                      joinedload(Interview.application).joinedload(Application.user),
+                      joinedload(Interview.application).joinedload(Application.job),
+                  )
                   .order_by(Interview.scheduled_at.desc()).all())
-    return render_template('hiring_manager_dashboard.html', jobs=jobs, interviews=interviews)
+    application_counts = dict(
+        db.session.query(Application.job_id, func.count(Application.id))
+        .join(Job)
+        .filter(Job.hiring_manager_id == g.user.id)
+        .group_by(Application.job_id)
+        .all()
+    )
+    return render_template(
+        'hiring_manager_dashboard.html',
+        jobs=jobs,
+        application_counts=application_counts,
+        applications=applications,
+        interviews=interviews,
+    )
 
 @main.route('/recruiter/interviews')
 @main.route('/recruiter/ai-screening')
@@ -2992,9 +3065,8 @@ def revoke_ai_interview(job_id, application_id):
 
 
 @main.route('/interviews')
+@role_required('recruiter')
 def interviews():
-    if g.user is None:
-        return redirect(url_for('main.auth'))
     jobs = Job.query.filter_by(user_id=g.user.id).order_by(Job.title.asc()).all()
     applications = Application.query.join(Job).filter(Job.user_id == g.user.id).all()
     interviewers = User.query.filter_by(company_name=g.user.company_name).order_by(User.first_name.asc()).all()
@@ -3040,9 +3112,8 @@ def _interview_payload(interview):
     }
 
 @main.route('/api/interviews', methods=['GET'])
+@api_role_required('recruiter')
 def api_interviews():
-    if g.user is None:
-        return jsonify({'error': 'Authentication required.'}), 401
     query = Interview.query.join(Application).join(Job).filter(Job.user_id == g.user.id)
     search = request.args.get('search', '').strip()
     status = request.args.get('status', '').strip()
@@ -3083,9 +3154,8 @@ def api_interviews():
     }})
 
 @main.route('/api/interviews', methods=['POST'])
+@api_role_required('recruiter')
 def create_interview_api():
-    if g.user is None:
-        return jsonify({'error': 'Authentication required.'}), 401
     try:
         application_id, interviewer_id, scheduled_at, duration = _parse_interview_payload(request.get_json(silent=True) or {})
     except ValueError as error:
@@ -3104,9 +3174,8 @@ def create_interview_api():
     return jsonify({'interview': _interview_payload(interview), 'email_sent': email_sent}), 201
 
 @main.route('/api/interviews/<int:interview_id>', methods=['PATCH'])
+@api_role_required('recruiter')
 def update_interview_api(interview_id):
-    if g.user is None:
-        return jsonify({'error': 'Authentication required.'}), 401
     interview = Interview.query.get_or_404(interview_id)
     if not _interview_owner(interview):
         return jsonify({'error': 'You do not have permission to update this interview.'}), 403
@@ -3136,13 +3205,13 @@ def update_interview_api(interview_id):
     return jsonify({'interview': _interview_payload(interview)})
 
 @main.route('/api/interviews/<int:interview_id>/cancel', methods=['POST'])
+@api_role_required('recruiter')
 def cancel_interview_api(interview_id):
     return update_interview_api(interview_id)
 
 @main.route('/api/interviews/<int:interview_id>/feedback', methods=['POST'])
+@api_role_required('recruiter')
 def interview_feedback_api(interview_id):
-    if g.user is None:
-        return jsonify({'error': 'Authentication required.'}), 401
     interview = Interview.query.get_or_404(interview_id)
     if not _interview_owner(interview):
         return jsonify({'error': 'You do not have permission to add feedback.'}), 403
@@ -3169,9 +3238,8 @@ def interview_feedback_api(interview_id):
     return jsonify({'interview': _interview_payload(interview)})
 
 @main.route('/api/interviews/<int:interview_id>/candidate')
+@api_role_required('recruiter')
 def interview_candidate_api(interview_id):
-    if g.user is None:
-        return jsonify({'error': 'Authentication required.'}), 401
     interview = Interview.query.get_or_404(interview_id)
     if not _interview_owner(interview):
         return jsonify({'error': 'You do not have permission to view this candidate.'}), 403

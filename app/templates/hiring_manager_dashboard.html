@@ -7,12 +7,16 @@
 <main class="hm-page">
   <header class="hm-hero"><h1>Hiring Manager Dashboard</h1><p>Interview progress and candidate reports for jobs assigned to you.</p></header>
   <section class="hm-grid" aria-label="Interview summary">
+    <article class="hm-metric"><strong>{{ jobs|length }}</strong><span>Assigned jobs</span></article>
+    <article class="hm-metric"><strong>{{ applications|length }}</strong><span>Applicants</span></article>
     <article class="hm-metric"><strong>{{ interviews|length }}</strong><span>AI interview sessions</span></article>
     <article class="hm-metric"><strong>{{ interviews|selectattr('status','equalto','Invited')|list|length }}</strong><span>Pending invitations</span></article>
     <article class="hm-metric"><strong>{{ interviews|selectattr('status','equalto','Completed')|list|length }}</strong><span>Completed</span></article>
-    <article class="hm-metric"><strong>{{ jobs|length }}</strong><span>Assigned jobs</span></article>
   </section>
-  <section class="hm-panel"><h2>Assigned jobs</h2>{% if jobs %}<ul>{% for job in jobs %}<li><strong>{{ job.title }}</strong> · {{ job.applications|length }} candidates</li>{% endfor %}</ul>{% else %}<p class="empty">No jobs have been assigned yet. Ask a recruiter to assign a job to your account.</p>{% endif %}</section>
+  <section class="hm-panel"><h2>Assigned jobs</h2>{% if jobs %}<ul>{% for job in jobs %}<li><strong>{{ job.title }}</strong> · {{ application_counts.get(job.id, 0) }} candidates · {{ 'Open' if job.is_open else 'Closed' }}</li>{% endfor %}</ul>{% else %}<p class="empty">No jobs have been assigned yet. Ask a recruiter to assign a job to your account.</p>{% endif %}</section>
+  <section class="hm-panel"><h2>Applicants on assigned jobs</h2><div class="hm-table-wrap"><table class="hm-table"><thead><tr><th>Candidate</th><th>Job</th><th>Status</th><th>Match score</th><th>Applied</th></tr></thead><tbody>
+  {% for application in applications %}<tr><td>{{ application.user.first_name }} {{ application.user.last_name }}</td><td>{{ application.job.title }}</td><td><span class="badge">{{ application.status }}</span></td><td>{% if application.ai_score is not none %}{{ '%.0f'|format(application.ai_score if application.ai_score > 1 else application.ai_score * 100) }}%{% else %}—{% endif %}</td><td>{{ application.timestamp.strftime('%b %d, %Y') if application.timestamp else '—' }}</td></tr>{% else %}<tr><td class="empty" colspan="5">No candidates have applied to your assigned jobs yet.</td></tr>{% endfor %}
+  </tbody></table></div></section>
   <section class="hm-panel"><h2>Candidate interviews</h2><div class="hm-table-wrap"><table class="hm-table"><thead><tr><th>Candidate</th><th>Job</th><th>Status</th><th>Completed</th><th>Score</th><th>Report</th></tr></thead><tbody>
   {% for interview in interviews %}<tr><td>{{ interview.application.user.first_name }} {{ interview.application.user.last_name }}</td><td>{{ interview.application.job.title }}</td><td><span class="badge">{{ interview.status }}</span></td><td>{{ interview.completed_at.strftime('%b %d, %Y') if interview.completed_at else '—' }}</td><td>{{ '%.0f'|format((interview.overall_score or 0) * 10) if interview.status == 'Completed' else '—' }}{% if interview.status == 'Completed' %}/100{% endif %}</td><td>{% if interview.status == 'Completed' %}<a href="{{ url_for('main.recruiter_interview_report', interview_id=interview.id) }}">View report</a>{% else %}<span class="muted">Not ready</span>{% endif %}</td></tr>{% else %}<tr><td class="empty" colspan="6">There are no interview sessions for your assigned jobs yet.</td></tr>{% endfor %}
   </tbody></table></div></section>

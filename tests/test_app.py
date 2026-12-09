@@ -1,8 +1,12 @@
+import json
 import os
 import tempfile
 import unittest
+from datetime import datetime
 from io import BytesIO
 from unittest.mock import patch
+
+from sqlalchemy.exc import IntegrityError
 
 
 database_fd, database_path = tempfile.mkstemp(suffix='.db')
@@ -12,7 +16,7 @@ os.environ['SESSION_TYPE'] = 'secure_cookie'
 os.environ['ENABLE_INTERVIEW_REMINDERS'] = 'false'
 
 from app import create_app, db
-from app.models import User, Job, SavedJob
+from app.models import Application, Interview, InterviewQuestionSet, User, Job, SavedJob
 from app.storage import delete_upload, read_upload, save_upload
 from app.deployment_status import get_deployment_status
 from werkzeug.security import generate_password_hash
@@ -92,6 +96,19 @@ class ApplicationBaselineTests(unittest.TestCase):
         self.assertEqual(response.get_json()['status'], 'ok')
         self.assertEqual(response.get_json()['checks']['database'], 'ok')
         self.assertEqual(response.get_json()['checks']['object_storage'], 'ok')
+
+    def test_sqlite_enforces_model_foreign_keys(self):
+        with self.app.app_context():
+            connection = db.engine.connect()
+            try:
+                self.assertEqual(connection.exec_driver_sql('PRAGMA foreign_keys').scalar_one(), 1)
+            finally:
+                connection.close()
+
+            db.session.add(Application(user_id=999, job_id=999, message=''))
+            with self.assertRaises(IntegrityError):
+                db.session.flush()
+            db.session.rollback()
 
     def test_existing_gunicorn_app_entrypoint_serves_health(self):
         from app import app as wsgi_application
@@ -288,6 +305,438 @@ class ApplicationBaselineTests(unittest.TestCase):
         response = client.get('/resume-screening')
         self.assertEqual(response.status_code, 302)
         self.assertIn('/student/jobs', response.headers['Location'])
+
+    def test_candidate_cannot_access_recruiter_interview_api(self):
+        client = self.app.test_client()
+        client.post('/sign', data={
+            'action': 'signin',
+            'email': 'student@example.com',
+            'password': 'password123',
+        })
+
+        response = client.get('/api/interviews')
+
+        self.assertEqual(response.status_code, 403)
+        self.assertIn('permission', response.get_json()['error'])
+
+    def test_recruiter_cannot_use_legacy_candidate_application_routes(self):
+        with self.app.app_context():
+            recruiter = User.query.filter_by(email='recruiter@example.com').first()
+            candidate = User.query.filter_by(email='student@example.com').first()
+            job = Job(
+                title='Python Developer',
+                location='Remote',
+                experience='Mid level',
+                description='Build and maintain Python services and APIs.',
+                salary='600000',
+                user_id=recruiter.id,
+            )
+            db.session.add(job)
+            db.session.flush()
+            application = Application(user_id=candidate.id, job_id=job.id, message='')
+            db.session.add(application)
+            db.session.commit()
+            job_id, application_id = job.id, application.id
+
+        recruiter_client = self.app.test_client()
+        recruiter_client.post('/sign', data={
+            'action': 'signin',
+            'email': 'recruiter@example.com',
+            'password': 'password123',
+        })
+
+        apply_response = recruiter_client.get(f'/apply/{job_id}')
+        self.assertEqual(apply_response.status_code, 302)
+        self.assertIn('/dashboard', apply_response.headers['Location'])
+        candidate_list_response = recruiter_client.get(f'/view_applications')
+        self.assertEqual(candidate_list_response.status_code, 302)
+        self.assertIn('/dashboard', candidate_list_response.headers['Location'])
+
+        with self.app.app_context():
+            self.assertEqual(Application.query.count(), 1)
+
+        candidate_client = self.app.test_client()
+        candidate_client.post('/sign', data={
+            'action': 'signin',
+            'email': 'student@example.com',
+            'password': 'password123',
+        })
+        response = candidate_client.post(f'/accept_application/{application_id}')
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('/student/jobs', response.headers['Location'])
+        with self.app.app_context():
+            self.assertEqual(db.session.get(Application, application_id).status, 'Applied')
+
+    def test_deactivated_user_session_is_revoked_on_next_request(self):
+        recruiter_client = self.app.test_client()
+        recruiter_client.post('/sign', data={
+            'action': 'signin',
+            'email': 'recruiter@example.com',
+            'password': 'password123',
+        })
+        admin_client = self.app.test_client()
+        admin_client.post('/sign', data={
+            'action': 'signin',
+            'email': 'admin@example.com',
+            'password': 'password123',
+        })
+        with self.app.app_context():
+            recruiter_id = User.query.filter_by(email='recruiter@example.com').first().id
+
+        admin_client.post(f'/admin/users/{recruiter_id}/toggle')
+        response = recruiter_client.get('/dashboard')
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('/sign', response.headers['Location'])
+        with recruiter_client.session_transaction() as session_data:
+            self.assertNotIn('user_id', session_data)
+
+    def test_admin_cannot_create_user_without_password(self):
+        client = self.app.test_client()
+        client.post('/sign', data={
+            'action': 'signin',
+            'email': 'admin@example.com',
+            'password': 'password123',
+        })
+
+        response = client.post('/admin/users/save', data={
+            'first_name': 'New',
+            'last_name': 'Candidate',
+            'email': 'new-candidate@example.com',
+            'phone_number': '1234567890',
+            'birthday': '2000-01-01',
+            'role': 'student',
+        })
+
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            self.assertIsNone(User.query.filter_by(email='new-candidate@example.com').first())
+
+    def test_recruiter_manager_assignment_limits_dashboard_applicants(self):
+        recruiter_client = self.app.test_client()
+        recruiter_client.post('/sign', data={
+            'action': 'signin',
+            'email': 'recruiter@example.com',
+            'password': 'password123',
+        })
+        with self.app.app_context():
+            manager_id = User.query.filter_by(email='manager@example.com').first().id
+            recruiter = User.query.filter_by(email='recruiter@example.com').first()
+            candidate = User.query.filter_by(email='student@example.com').first()
+            recruiter_id = recruiter.id
+            candidate_id = candidate.id
+            other_manager = User(
+                first_name='External',
+                last_name='Manager',
+                company_name='Other Co',
+                email='external-manager@example.com',
+                phone_number='1234567890',
+                birthday='1985-01-01',
+                password=generate_password_hash('password123'),
+                role='hiring_manager',
+            )
+            db.session.add(other_manager)
+            db.session.commit()
+            other_manager_id = other_manager.id
+
+        rejected_assignment = recruiter_client.post('/create_job', data={
+            'title': 'Invalid manager assignment',
+            'location': 'Remote',
+            'experience': 'Mid level',
+            'description': 'Build and maintain Python services and APIs for our platform.',
+            'salary': '600000',
+            'job_type': 'Full-time',
+            'job_role': 'Engineering',
+            'hiring_manager_id': str(other_manager_id),
+        })
+        self.assertEqual(rejected_assignment.status_code, 302)
+        with self.app.app_context():
+            self.assertIsNone(Job.query.filter_by(title='Invalid manager assignment').first())
+
+        response = recruiter_client.post('/create_job', data={
+            'title': 'Manager-visible role',
+            'location': 'Remote',
+            'experience': 'Mid level',
+            'description': 'Build and maintain Python services and APIs for our platform.',
+            'salary': '600000',
+            'job_type': 'Full-time',
+            'job_role': 'Engineering',
+            'hiring_manager_id': str(manager_id),
+        })
+        self.assertEqual(response.status_code, 302)
+
+        with self.app.app_context():
+            assigned_job = Job.query.filter_by(title='Manager-visible role').one()
+            self.assertEqual(assigned_job.hiring_manager_id, manager_id)
+            db.session.add(Application(user_id=candidate_id, job_id=assigned_job.id, message=''))
+            unassigned_job = Job(
+                title='Recruiter-only role',
+                location='Remote',
+                experience='Mid level',
+                description='Build and maintain Python services and APIs for our platform.',
+                salary='600000',
+                user_id=recruiter_id,
+            )
+            db.session.add(unassigned_job)
+            db.session.flush()
+            db.session.add(Application(user_id=candidate_id, job_id=unassigned_job.id, message=''))
+            db.session.commit()
+
+        manager_client = self.app.test_client()
+        manager_client.post('/sign', data={
+            'action': 'signin',
+            'email': 'manager@example.com',
+            'password': 'password123',
+        })
+        response = manager_client.get('/hiring-manager/dashboard')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'Manager-visible role', response.data)
+        self.assertIn(b'Test Student', response.data)
+        self.assertNotIn(b'Recruiter-only role', response.data)
+        self.assertEqual(
+            manager_client.get('/recruiter/applications').status_code,
+            302,
+        )
+
+    def test_admin_reassignment_requires_recruiter_to_own_selected_job(self):
+        with self.app.app_context():
+            recruiter = User.query.filter_by(email='recruiter@example.com').first()
+            candidate = User.query.filter_by(email='student@example.com').first()
+            other_recruiter = User(
+                first_name='Other',
+                last_name='Recruiter',
+                company_name='Other Co',
+                email='other-recruiter@example.com',
+                phone_number='1234567890',
+                birthday='1990-01-01',
+                password=generate_password_hash('password123'),
+                role='recruiter',
+            )
+            job = Job(
+                title='Owned role',
+                location='Remote',
+                experience='Mid level',
+                description='Build and maintain Python services and APIs for our platform.',
+                salary='600000',
+                user_id=recruiter.id,
+            )
+            db.session.add_all([other_recruiter, job])
+            db.session.flush()
+            application = Application(user_id=candidate.id, job_id=job.id, message='')
+            db.session.add(application)
+            db.session.commit()
+            job_id, application_id, other_recruiter_id = job.id, application.id, other_recruiter.id
+
+        admin_client = self.app.test_client()
+        admin_client.post('/sign', data={
+            'action': 'signin',
+            'email': 'admin@example.com',
+            'password': 'password123',
+        })
+        response = admin_client.post(
+            f'/admin/applications/{application_id}/reassign',
+            data={'job_id': str(job_id), 'recruiter_id': str(other_recruiter_id)},
+        )
+
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            self.assertEqual(db.session.get(Application, application_id).job_id, job_id)
+
+    def test_candidate_cannot_apply_to_closed_job_or_reupload_duplicate(self):
+        client = self.app.test_client()
+        client.post('/sign', data={
+            'action': 'signin',
+            'email': 'student@example.com',
+            'password': 'password123',
+        })
+        with self.app.app_context():
+            recruiter = User.query.filter_by(email='recruiter@example.com').first()
+            candidate = User.query.filter_by(email='student@example.com').first()
+            closed_job = Job(
+                title='Closed role',
+                location='Remote',
+                experience='Mid level',
+                description='Build and maintain Python services and APIs for our platform.',
+                salary='600000',
+                user_id=recruiter.id,
+                is_open=False,
+            )
+            open_job = Job(
+                title='Open role',
+                location='Remote',
+                experience='Mid level',
+                description='Build and maintain Python services and APIs for our platform.',
+                salary='600000',
+                user_id=recruiter.id,
+            )
+            db.session.add_all([closed_job, open_job])
+            db.session.flush()
+            duplicate = Application(user_id=candidate.id, job_id=open_job.id, message='')
+            db.session.add(duplicate)
+            db.session.commit()
+            closed_job_id, open_job_id = closed_job.id, open_job.id
+
+        closed_response = client.post(f'/student/apply/{closed_job_id}')
+        self.assertEqual(closed_response.status_code, 302)
+        self.assertIn(f'/student/job/{closed_job_id}', closed_response.headers['Location'])
+
+        with patch('app.routes.save_upload') as save_upload:
+            duplicate_response = client.post(
+                f'/student/apply/{open_job_id}',
+                data={'resume': (BytesIO(b'duplicate resume'), 'resume.txt')},
+                content_type='multipart/form-data',
+            )
+        self.assertEqual(duplicate_response.status_code, 302)
+        save_upload.assert_not_called()
+        with self.app.app_context():
+            self.assertEqual(Application.query.count(), 1)
+
+    def test_candidate_application_stores_resume_and_screening_score(self):
+        with self.app.app_context():
+            recruiter = User.query.filter_by(email='recruiter@example.com').first()
+            candidate = User.query.filter_by(email='student@example.com').first()
+            job = Job(
+                title='Screening role',
+                location='Remote',
+                experience='Mid level',
+                description='Build and maintain Python services and APIs for our platform.',
+                salary='600000',
+                user_id=recruiter.id,
+            )
+            db.session.add(job)
+            db.session.commit()
+            job_id, candidate_id = job.id, candidate.id
+
+        client = self.app.test_client()
+        client.post('/sign', data={
+            'action': 'signin',
+            'email': 'student@example.com',
+            'password': 'password123',
+        })
+        with patch('app.routes.save_upload'), \
+                patch('app.routes.read_upload', return_value=b'resume bytes'), \
+                patch('app.routes.extract_resume_text', return_value='Python developer experience'), \
+                patch('app.routes.evaluate_cv', return_value=(True, 0.85)):
+            response = client.post(
+                f'/student/apply/{job_id}',
+                data={'resume': (BytesIO(b'resume bytes'), 'candidate.txt'), 'cover_note': 'Interested.'},
+                content_type='multipart/form-data',
+            )
+
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            application = Application.query.filter_by(user_id=candidate_id, job_id=job_id).one()
+            self.assertEqual(application.status, 'Applied')
+            self.assertEqual(application.ai_score, 0.85)
+            self.assertTrue(application.submitted_resume.startswith(f'student_{candidate_id}_'))
+
+    def test_final_ai_interview_answer_completes_interview_and_updates_history(self):
+        with self.app.app_context():
+            candidate = User.query.filter_by(email='student@example.com').first()
+            recruiter = User.query.filter_by(email='recruiter@example.com').first()
+            job = Job(
+                title='Python Engineer',
+                location='Remote',
+                experience='Mid level',
+                description='Build and maintain Python services and APIs for our platform.',
+                salary='600000',
+                user_id=recruiter.id,
+            )
+            db.session.add(job)
+            db.session.flush()
+            application = Application(
+                user_id=candidate.id,
+                job_id=job.id,
+                message='',
+                status='Interview',
+                interview_access='granted',
+            )
+            db.session.add(application)
+            db.session.flush()
+            question = 'Describe a Python service you built and how you tested it.'
+            question_set = InterviewQuestionSet(
+                job_id=job.id,
+                questions=json.dumps([question]),
+                config='{}',
+            )
+            db.session.add(question_set)
+            db.session.flush()
+            interview = Interview(
+                application_id=application.id,
+                interviewer_id=recruiter.id,
+                interview_type='AI Interview',
+                scheduled_at=datetime.utcnow(),
+                duration_minutes=30,
+                question_set_id=question_set.id,
+                questions=json.dumps([question]),
+                config='{}',
+                status='In Progress',
+                started_at=datetime.utcnow(),
+            )
+            db.session.add(interview)
+            db.session.commit()
+            application_id, interview_id = application.id, interview.id
+
+        client = self.app.test_client()
+        client.post('/sign', data={
+            'action': 'signin',
+            'email': 'student@example.com',
+            'password': 'password123',
+        })
+        report = {
+            'overall_score': 80,
+            'recommendation': 'Recommended',
+        }
+        with patch('app.routes.generate_interview_followup', return_value=None), \
+                patch('app.routes.evaluate_interview_response', return_value={'score': 8, 'feedback': 'Clear example.'}), \
+                patch('app.routes.evaluate_interview_transcript', return_value=report):
+            response = client.post(
+                f'/student/interview/{application_id}?interview_id={interview_id}',
+                data={'question_index': '0', 'answer': 'I built and tested a Python API.'},
+            )
+
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            completed = db.session.get(Interview, interview_id)
+            application = db.session.get(Application, application_id)
+            self.assertEqual(completed.status, 'Completed')
+            self.assertEqual(application.interview_access, 'completed')
+            self.assertEqual(application.status, 'Under Review')
+            self.assertEqual(json.loads(application.status_history)[-1]['status'], 'Under Review')
+
+    def test_application_status_change_sends_candidate_email(self):
+        with self.app.app_context():
+            recruiter = User.query.filter_by(email='recruiter@example.com').first()
+            candidate = User.query.filter_by(email='student@example.com').first()
+            job = Job(
+                title='Status notification role',
+                location='Remote',
+                experience='Mid level',
+                description='Build and maintain Python services and APIs for our platform.',
+                salary='600000',
+                user_id=recruiter.id,
+            )
+            db.session.add(job)
+            db.session.flush()
+            application = Application(user_id=candidate.id, job_id=job.id, message='')
+            db.session.add(application)
+            db.session.commit()
+            application_id = application.id
+
+        client = self.app.test_client()
+        client.post('/sign', data={
+            'action': 'signin',
+            'email': 'recruiter@example.com',
+            'password': 'password123',
+        })
+        with patch('app.routes._send_feedback_email', return_value=True) as send_email:
+            response = client.post(f'/accept_application/{application_id}')
+
+        self.assertEqual(response.status_code, 302)
+        send_email.assert_called_once()
+        self.assertEqual(send_email.call_args.args[0], 'student@example.com')
+        self.assertIn('Offered', send_email.call_args.args[2])
 
     def test_student_can_save_and_unsave_job(self):
         client = self.app.test_client()

@@ -10,7 +10,7 @@ from flask_session import Session
 from flask_migrate import Migrate  # type: ignore
 from flask_cors import CORS
 from pymongo import MongoClient
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
 from werkzeug.middleware.proxy_fix import ProxyFix
 from .config import Config
@@ -86,6 +86,18 @@ def _get_mongo_collection(mongo_uri, database_name):
 
 
 applications_collection = None
+
+
+def _enable_sqlite_foreign_keys(engine):
+    if engine.dialect.name != 'sqlite':
+        return
+
+    def enable_foreign_keys(connection, _connection_record):
+        cursor = connection.cursor()
+        cursor.execute('PRAGMA foreign_keys=ON')
+        cursor.close()
+
+    event.listen(engine, 'connect', enable_foreign_keys)
 
 
 def _add_missing_column(table_name, column_name, column_sql):
@@ -242,7 +254,9 @@ def create_app():
         app.config['MONGO_DB_NAME'],
     )
 
-    db.init_app(app)  
+    db.init_app(app)
+    with app.app_context():
+        _enable_sqlite_foreign_keys(db.engine)
     migrate.init_app(app, db)
     if app.config['SESSION_TYPE'] not in {'secure_cookie', 'null'}:
         sess.init_app(app)

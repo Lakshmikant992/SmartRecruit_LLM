@@ -66,9 +66,18 @@ To set up the RucRut application locally, follow these steps:
    The application will be available on `http://localhost:5000`.
    Check its relational DB connection at `http://localhost:5000/healthz`.
 
-The app creates missing tables and applies the existing additive schema checks on
-startup. This repository does not include Flask-Migrate revision files, so do not
-run `flask db upgrade` as a substitute for reviewed schema migrations.
+The app preserves the existing additive schema checks on startup. Flask-Migrate
+now records a non-destructive baseline; the first upgrade creates only missing
+tables and validates required columns without dropping existing tables or rows.
+Run migrations explicitly before deploying:
+
+```powershell
+python -m flask --app app:create_app db upgrade
+```
+
+Render runs this upgrade before starting Gunicorn. The baseline intentionally
+cannot be downgraded because removing legacy tables could destroy application
+data. Create reviewed migration revisions for future schema changes.
 
 Run a safe database check from the project directory with
 `python scripts\database_healthcheck.py`. It checks SQL connectivity, required
