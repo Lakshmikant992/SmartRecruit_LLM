@@ -107,6 +107,18 @@ Run the focused Flask test suite with:
 python -m unittest discover -s tests -v
 ```
 
+Run the browser end-to-end suite with:
+
+```bash
+npm install
+npx playwright install chromium
+npm run test:e2e
+```
+
+The Playwright suite starts an isolated Flask server with a disposable SQLite
+database, seeded test accounts, and temporary upload folders. It does not use
+the configured `.env` database or the local application database.
+
 6. **Access MongoDB**:
    - Ensure MongoDB is running, and it's properly configured in the `.env` file.
 
