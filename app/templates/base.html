@@ -4,8 +4,10 @@
     <meta charset="UTF-8">
     <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="{{ csrf_token }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+    {% block extra_head %}{% endblock %}
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -15,6 +17,11 @@
     <title>{% block title %}Home{% endblock %}</title>
 </head>
 <body>
+    {% if demo_mode %}
+    <div role="status" style="position:relative;z-index:1001;margin:0;padding:7px 12px;background:#fff3cd;color:#664d03;text-align:center;font-size:12px;font-weight:700;">
+        DEMO MODE — Sample accounts and simulated screening/interview records are for development only.
+    </div>
+    {% endif %}
     <div class="nav-scrim" data-nav-close aria-hidden="true"></div>
     <nav id="primary-navigation" aria-label="Primary navigation">
         <div class="logo-name">
@@ -71,9 +78,49 @@
                     <span class="link-name">Student Feedback</span>
                 </a></li>
                 {% elif user and user.role == 'hiring_manager' %}
-                <li><a href="{{ url_for('main.hiring_manager_dashboard') }}">
+                <li><a href="{{ url_for('main.hiring_manager_dashboard', _anchor='overview') }}">
                     <i class="uil uil-dashboard" data-lucide="layout-dashboard"></i>
-                    <span class="link-name">Hiring Manager Dashboard</span>
+                    <span class="link-name">Overview</span>
+                </a></li>
+                <li><a href="{{ url_for('main.hiring_manager_dashboard', _anchor='jobs') }}">
+                    <i class="uil uil-briefcase" data-lucide="briefcase-business"></i>
+                    <span class="link-name">My Assigned Jobs</span>
+                </a></li>
+                <li><a href="{{ url_for('main.hiring_manager_dashboard', _anchor='candidates') }}">
+                    <i class="uil uil-users-alt" data-lucide="users-round"></i>
+                    <span class="link-name">Candidate Pipeline</span>
+                </a></li>
+                <li><a href="{{ url_for('main.hiring_manager_dashboard', _anchor='screening') }}">
+                    <i class="uil uil-robot" data-lucide="scan-search"></i>
+                    <span class="link-name">AI Screening Reviews</span>
+                </a></li>
+                <li><a href="{{ url_for('main.hiring_manager_dashboard', _anchor='interviews') }}">
+                    <i class="uil uil-calendar-alt" data-lucide="calendar-days"></i>
+                    <span class="link-name">Interviews</span>
+                </a></li>
+                <li><a href="{{ url_for('main.hiring_manager_dashboard', _anchor='comparison') }}">
+                    <i class="uil uil-chart-bar" data-lucide="columns-3"></i>
+                    <span class="link-name">Candidate Comparison</span>
+                </a></li>
+                <li><a href="{{ url_for('main.hiring_manager_dashboard', _anchor='decisions') }}">
+                    <i class="uil uil-check-circle" data-lucide="list-checks"></i>
+                    <span class="link-name">Hiring Decisions</span>
+                </a></li>
+                <li><a href="{{ url_for('main.hiring_manager_dashboard', _anchor='collaboration') }}">
+                    <i class="uil uil-comments" data-lucide="messages-square"></i>
+                    <span class="link-name">Recruiter Collaboration</span>
+                </a></li>
+                <li><a href="{{ url_for('main.hiring_manager_dashboard', _anchor='tasks') }}">
+                    <i class="uil uil-clipboard-alt" data-lucide="clipboard-check"></i>
+                    <span class="link-name">Tasks &amp; Notifications</span>
+                </a></li>
+                <li><a href="{{ url_for('main.hiring_manager_dashboard', _anchor='analytics') }}">
+                    <i class="uil uil-chart-line" data-lucide="chart-no-axes-combined"></i>
+                    <span class="link-name">Analytics &amp; Reports</span>
+                </a></li>
+                <li><a href="{{ url_for('main.settings') }}">
+                    <i class="uil uil-setting" data-lucide="settings"></i>
+                    <span class="link-name">Profile &amp; Settings</span>
                 </a></li>
                 {% else %}
                 <li><a href="{{ url_for('main.recruiter_applications') }}">
@@ -83,6 +130,10 @@
                 <li><a href="{{ url_for('main.my_jobs') }}">
                     <i class="uil uil-briefcase" data-lucide="briefcase"></i>
                     <span class="link-name">My Jobs</span>
+                </a></li>
+                <li><a href="{{ url_for('main.recruiter_hiring_manager_messages') }}">
+                    <i class="uil uil-comments" data-lucide="messages-square"></i>
+                    <span class="link-name">Manager Collaboration</span>
                 </a></li>
                 <li><a href="{{ url_for('main.resume_screening') }}">
                     <i class="uil uil-robot" data-lucide="bot"></i>
@@ -108,10 +159,13 @@
                 <!-- Add more links if needed -->
             </ul>
             <ul class="logout-mode">
-                <li><a href="{{ url_for('main.logout') }}">
+                <li><form method="post" action="{{ url_for('main.logout') }}" class="logout-form">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="nav-logout-button">
                     <i class="uil uil-signout" data-lucide="log-out"></i>
                     <span class="link-name">Logout</span>
-                </a></li>
+                    </button>
+                </form></li>
                 <li class="mode">
                     <a href="#">
                         <i class="uil uil-moon" data-lucide="moon"></i>
@@ -133,15 +187,20 @@
             </div>
             <div class="topbar-actions">
                 <label class="topbar-search"><i class="uil uil-search" data-lucide="search"></i><input type="search" placeholder="Find a page..." aria-label="Filter navigation links" data-nav-search></label>
-                <a class="notification-button icon-button" href="{{ url_for('main.student_interviews' if user and user.role == 'student' else 'main.staff_feedback' if user and user.role == 'admin' else 'main.hiring_manager_dashboard' if user and user.role == 'hiring_manager' else 'main.recruiter_interviews') }}" aria-label="Open updates"><i class="uil uil-bell" data-lucide="bell"></i></a>
+                <a class="notification-button icon-button" href="{{ url_for('main.student_interviews' if user and user.role == 'student' else 'main.staff_feedback' if user and user.role == 'admin' else 'main.hiring_manager_dashboard' if user and user.role == 'hiring_manager' else 'main.recruiter_interviews') }}" aria-label="Open updates{% if demo_notification_count %}: {{ demo_notification_count }} unread{% endif %}">
+                    <i class="uil uil-bell" data-lucide="bell"></i>{% if demo_notification_count %}<span style="margin-left:4px;color:#2563eb;font-size:11px;font-weight:800;">{{ demo_notification_count }}</span>{% endif %}
+                </a>
                 <details class="profile-dropdown">
                     <summary class="profile-menu" aria-label="Open profile menu">
                         {% if user and user.profile_photo %}<img src="{{ upload_url('photos', user.profile_photo) }}" alt="" onerror="this.hidden=true; this.nextElementSibling.hidden=false;"><span class="avatar-fallback" hidden>{{ user.first_name[:1] }}{{ user.last_name[:1] }}</span>{% else %}<span class="avatar-fallback">{{ user.first_name[:1] }}{{ user.last_name[:1] }}</span>{% endif %}
-                        <span class="profile-copy"><strong>{{ user.first_name }} {{ user.last_name }}</strong><small>{{ user.role|replace('_', ' ')|title }}</small></span><i class="uil uil-angle-down profile-chevron" data-lucide="chevron-down"></i>
+                        <span class="profile-copy"><strong>{{ user.first_name }} {{ user.last_name }}{% if user.is_demo %} <em>(Demo)</em>{% endif %}</strong><small>{{ user.role|replace('_', ' ')|title }}</small></span><i class="uil uil-angle-down profile-chevron" data-lucide="chevron-down"></i>
                     </summary>
                     <div class="profile-dropdown-menu">
                         <a href="{{ url_for('main.student_profile' if user and user.role == 'student' else 'main.settings') }}"><i class="uil uil-user" data-lucide="user-round"></i> Account settings</a>
-                        <a href="{{ url_for('main.logout') }}"><i class="uil uil-signout" data-lucide="log-out"></i> Sign out</a>
+                        <form method="post" action="{{ url_for('main.logout') }}">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="profile-logout-button"><i class="uil uil-signout" data-lucide="log-out"></i> Sign out</button>
+                        </form>
                     </div>
                 </details>
             </div>
@@ -152,5 +211,6 @@
         </div>
     </section>
     <script src="{{ url_for('static', filename='script.js') }}"></script>
+    {% block extra_scripts %}{% endblock %}
 </body>
 </html>

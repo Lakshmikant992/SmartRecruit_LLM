@@ -1,0 +1,24 @@
+{% extends 'base.html' %}
+{% block title %}Candidate Comparison · Hiring Manager{% endblock %}
+{% block extra_head %}<link rel="stylesheet" href="{{ url_for('static', filename='hiring_manager.css') }}">{% endblock %}
+{% block topbar_title %}Candidate Comparison{% endblock %}
+{% block breadcrumb %}Comparison{% endblock %}
+{% block content %}
+<main class="hm-workspace">
+  <div class="hm-header"><div><h1>Candidate comparison</h1><p>{{ applications[0].job.title }} · {{ applications|length }} candidates · Assigned to you</p></div><a class="hm-button" href="{{ url_for('main.hiring_manager_dashboard', _anchor='candidates') }}">Back to pipeline</a></div>
+  <div class="hm-disclaimer">Compare candidates using role-related evidence only. Demographic characteristics are not included. ATS match scores are advisory, and simulated demo scores are not outputs from a live AI model.</div>
+  <section class="hm-section"><div class="hm-table-wrap"><table class="hm-table" style="min-width:800px"><thead><tr><th>Role-related criteria</th>{% for application in applications %}<th>{{ application.user.first_name }} {{ application.user.last_name }}<br><span class="hm-muted">{{ application.status }}</span></th>{% endfor %}</tr></thead><tbody>
+    <tr><th>Education</th>{% for application in applications %}<td>{{ application.user.education or 'Not provided' }}</td>{% endfor %}</tr>
+    <tr><th>Experience</th>{% for application in applications %}<td>{{ '%g years'|format(application.user.experience_years) if application.user.experience_years is not none else 'Not provided' }}</td>{% endfor %}</tr>
+    <tr><th>Technical skills</th>{% for application in applications %}<td>{{ application.user.skills or 'Not provided' }}</td>{% endfor %}</tr>
+    <tr><th>ATS match · advisory</th>{% for application in applications %}{% set score = application.ai_score or 0 %}<td>{{ '%.0f'|format(score * 100 if score <= 1 else score) }}%{% if application.is_demo %} · simulated{% endif %}</td>{% endfor %}</tr>
+    <tr><th>Technical interview performance</th>{% for application in applications %}<td>{{ application.manager_interview_score if application.manager_interview_score is not none else 'Not evaluated' }}{% if application.manager_interview_score is not none %}/10{% endif %}</td>{% endfor %}</tr>
+    <tr><th>Communication evaluation</th>{% for application in applications %}<td>{{ application.manager_review.communication ~ '/5' if application.manager_review else 'Not evaluated' }}</td>{% endfor %}</tr>
+    <tr><th>Role suitability</th>{% for application in applications %}<td>{{ application.manager_review.role_suitability ~ '/5' if application.manager_review else 'Not evaluated' }}</td>{% endfor %}</tr>
+    <tr><th>Missing required skills</th>{% for application in applications %}<td>{% for skill in application.manager_missing %}<span class="hm-chip">{{ skill }}</span> {% else %}None identified{% endfor %}</td>{% endfor %}</tr>
+    <tr><th>Recruiter feedback</th>{% for application in applications %}<td>{{ application.recruiter_notes if application.recruiter_notes_visible and application.recruiter_notes else 'No shared recruiter notes' }}</td>{% endfor %}</tr>
+    <tr><th>Hiring manager feedback</th>{% for application in applications %}<td>{{ application.manager_review.comments if application.manager_review else 'No evaluation recorded' }}</td>{% endfor %}</tr>
+    <tr><th>Review</th>{% for application in applications %}<td><a class="hm-link" href="{{ url_for('main.hiring_manager_application_review', application_id=application.id) }}">Open profile</a></td>{% endfor %}</tr>
+  </tbody></table></div></section>
+</main>
+{% endblock %}

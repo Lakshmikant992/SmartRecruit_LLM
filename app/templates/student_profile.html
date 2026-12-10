@@ -31,6 +31,11 @@
     </div>
 
     <div style="margin-top:16px;">
+      <label for="profile-location">Location</label>
+      <input id="profile-location" type="text" name="location" maxlength="100" value="{{ user.location or '' }}" placeholder="City, State" />
+    </div>
+
+    <div style="margin-top:16px;">
       <label>Skills</label>
       <textarea name="skills" placeholder="Python, SQL, Data Analysis, Communication...">{{ user.skills or '' }}</textarea>
     </div>
@@ -38,6 +43,11 @@
     <div style="margin-top:16px;">
       <label>Education</label>
       <textarea name="education" placeholder="Degree, institution, graduation year...">{{ user.education or '' }}</textarea>
+    </div>
+
+    <div style="margin-top:16px;">
+      <label for="experience-years">Relevant experience (years)</label>
+      <input id="experience-years" type="number" name="experience_years" min="0" max="60" step="0.5" value="{{ user.experience_years if user.experience_years is not none else '' }}" />
     </div>
 
     <div style="margin-top:16px;">

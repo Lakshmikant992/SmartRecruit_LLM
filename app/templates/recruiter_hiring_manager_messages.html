@@ -1,0 +1,18 @@
+{% extends 'base.html' %}
+{% block title %}Hiring Manager Messages{% endblock %}
+{% block extra_head %}<link rel="stylesheet" href="{{ url_for('static', filename='hiring_manager.css') }}">{% endblock %}
+{% block topbar_title %}Recruiter Collaboration{% endblock %}
+{% block breadcrumb %}Manager messages{% endblock %}
+{% block content %}
+<main class="hm-workspace">
+  {% with flashes = get_flashed_messages(with_categories=true) %}{% if flashes %}<div class="hm-flashes" aria-live="polite">{% for category, message in flashes %}<div class="hm-toast hm-toast-{{ category }}" role="status">{{ message }}</div>{% endfor %}</div>{% endif %}{% endwith %}
+  <div class="hm-header"><div><h1>Hiring manager messages</h1><p>Respond to candidate requests from managers assigned to jobs you own.</p></div></div>
+  <section class="hm-section">
+    {% if messages %}{% for message in messages %}
+    <article class="hm-message-card"><div class="hm-toolbar" style="justify-content:space-between"><strong>{{ message.job.title }}{% if message.application %} · {{ message.application.user.first_name }} {{ message.application.user.last_name }}{% endif %}</strong><span class="hm-status">{{ message.status }}</span></div><p><strong>{{ message.sender.first_name }} {{ message.sender.last_name }}:</strong> {{ message.body }}</p><small class="hm-muted">{{ message.created_at.strftime('%b %d, %Y %H:%M') }} · {{ message.message_type|replace('_',' ')|title }}</small>
+      {% if message.response_body %}<p><strong>Your reply:</strong> {{ message.response_body }}</p>{% elif message.status == 'Pending' %}<form class="hm-message-form" method="post" action="{{ url_for('main.recruiter_reply_hiring_manager_message', message_id=message.id) }}" style="margin-top:12px"><label class="hm-field">Reply<textarea name="response_body" maxlength="4000" required placeholder="Reply to the hiring manager"></textarea></label><button class="hm-button-primary" type="submit">Send reply</button></form>{% endif %}
+    </article>
+    {% endfor %}{% else %}<div class="hm-empty">There are no messages from hiring managers for your assigned jobs.</div>{% endif %}
+  </section>
+</main>
+{% endblock %}

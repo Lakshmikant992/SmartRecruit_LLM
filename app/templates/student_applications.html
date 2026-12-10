@@ -95,5 +95,14 @@
     </div>
     {% endfor %}
   </div>
+  {% if pagination and pagination.pages > 1 %}
+  <nav aria-label="Application pages" style="display:flex;gap:8px;margin-top:16px;">
+    {% for page_number in pagination.iter_pages(left_edge=1,right_edge=1,left_current=2,right_current=2) %}
+      {% if page_number %}
+      <a href="{{ url_for('main.student_applications', page=page_number, status=selected_status, sort=selected_sort) }}" style="padding:8px 11px;border-radius:8px;border:1px solid #d8deea;text-decoration:none;{% if page_number == pagination.page %}background:#315fa8;color:#fff{% endif %}">{{ page_number }}</a>
+      {% else %}<span>…</span>{% endif %}
+    {% endfor %}
+  </nav>
+  {% endif %}
 </div>
 {% endblock %}

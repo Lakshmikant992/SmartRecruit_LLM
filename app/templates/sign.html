@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="{{ csrf_token }}">
     <title>Login & Signup</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='logcss.css') }}">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
@@ -79,6 +80,7 @@
         <div class="forms-container">
             <div class="form-control signup-form" style="justify-content: flex-start;">
                 <form method="POST" action="/sign">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                     <h2>Signup</h2>
                     <input type="text" name="first_name" placeholder="First Name" required />
                     <input type="text" name="last_name" placeholder="Last Name" required />
@@ -99,6 +101,7 @@
             </div>
             <div class="form-control signin-form">
                 <form method="POST" action="/sign">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                     <h2>Signin</h2>
                     <input type="email" name="email" placeholder="Email" required />
                     <input type="password" name="password" placeholder="Password" required />

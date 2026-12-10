@@ -4,11 +4,17 @@
 
 {% block content %}
 <div class="create-job">
+    {% with messages=get_flashed_messages(with_categories=true) %}
+      {% for category,message in messages %}
+      <div class="job-form-alert" role="alert" style="margin-bottom:12px;padding:12px;border-radius:8px;background:{% if category == 'danger' %}#fee2e2{% else %}#ecfdf5{% endif %};color:{% if category == 'danger' %}#991b1b{% else %}#166534{% endif %};">{{ message }}</div>
+      {% endfor %}
+    {% endwith %}
     <div class="title">
         <i class="uil uil-briefcase"></i>
         <span class="text">Create Job</span>
     </div>
     <form action="{{ url_for('main.create_job') }}" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <div class="form-group">
             <label for="job-title">Job Title</label>
             <input type="text" id="job-title" name="title" placeholder="Enter job title" required>
@@ -30,6 +36,11 @@
             <select id="job-location" name="location" required>
                 <option value="" disabled selected>Select job location</option>
                 <option value="Remote">Remote</option>
+                <option value="Pune">Pune</option>
+                <option value="Mumbai">Mumbai</option>
+                <option value="Bengaluru">Bengaluru</option>
+                <option value="Hyderabad">Hyderabad</option>
+                <option value="Noida">Noida</option>
                 <option value="New York, NY">New York, NY</option>
                 <option value="London, UK">London, UK</option>
                 <option value="Toronto, Canada">Toronto, Canada</option>
@@ -47,6 +58,22 @@
         <div class="form-group">
             <label for="job-salary">Salary</label>
             <input type="number" id="job-salary" name="salary" placeholder="Enter job salary" required step="0.01">
+        </div>
+        <div class="form-group">
+            <label for="job-skills">Required Skills</label>
+            <input type="text" id="job-skills" name="required_skills" placeholder="e.g. Python, Flask, SQLAlchemy">
+        </div>
+        <div class="form-group">
+            <label for="job-qualification">Minimum Qualification</label>
+            <input type="text" id="job-qualification" name="minimum_qualification" placeholder="e.g. B.Tech or MCA">
+        </div>
+        <div class="form-group">
+            <label for="job-openings">Number of Openings</label>
+            <input type="number" id="job-openings" name="number_of_openings" min="1" max="100" value="1" required>
+        </div>
+        <div class="form-group">
+            <label for="job-deadline">Application Deadline</label>
+            <input type="date" id="job-deadline" name="application_deadline">
         </div>
         <div class="form-group">
             <label for="hiring-manager">Hiring Manager</label>

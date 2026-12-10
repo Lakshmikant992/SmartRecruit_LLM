@@ -56,5 +56,12 @@
     </tbody></table>
   </section>
   <section class="mobile-list">{% for application in applications %}{% set display_status = 'Offered' if application.status == 'Accepted' else ('Under Review' if application.status == 'Pending' else application.status) %}<article class="mobile-card"><h3><a class="candidate-link" href="{{ url_for('main.recruiter_application_profile', application_id=application.id) }}">{{ application.user.first_name }} {{ application.user.last_name }}</a></h3><p>{{ application.job.title }} · {{ application.timestamp.strftime('%b %d, %Y') if application.timestamp else 'N/A' }}</p><p><strong class="score">{{ '%.0f'|format((application.ai_score or 0) * 100 if (application.ai_score or 0) <= 1 else (application.ai_score or 0)) }}%</strong> match · <span class="status status-{{ display_status|lower|replace(' ','-') }}">{{ display_status }}</span></p><a class="candidate-link" href="{{ url_for('main.recruiter_application_profile', application_id=application.id) }}">View Candidate Profile</a></article>{% else %}<article class="mobile-card">No applications match these filters.</article>{% endfor %}</section>
+  {% if pagination and pagination.pages > 1 %}
+  <nav aria-label="Application pages" style="display:flex;gap:8px;margin-top:16px;">
+    {% for page_number in pagination.iter_pages(left_edge=1,right_edge=1,left_current=2,right_current=2) %}
+      {% if page_number %}<a href="{{ url_for('main.recruiter_applications', page=page_number, job_id=selected_job, status=selected_status, sort=selected_sort) }}" style="padding:8px 11px;border-radius:8px;border:1px solid #d8deea;text-decoration:none;{% if page_number == pagination.page %}background:#315fa8;color:#fff{% endif %}">{{ page_number }}</a>{% else %}<span>…</span>{% endif %}
+    {% endfor %}
+  </nav>
+  {% endif %}
 </div>
 {% endblock %}

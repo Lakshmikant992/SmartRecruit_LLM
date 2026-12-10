@@ -2,7 +2,7 @@ from flask import Blueprint, render_template, redirect, url_for, flash, request,
 from markdown import markdown
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from email.message import EmailMessage
 from io import BytesIO, StringIO
@@ -17,17 +17,74 @@ import logging
 import time
 import json
 import mimetypes
-from sqlalchemy import event, func, text
+import secrets
+import hmac
+from urllib.parse import urlparse
+from sqlalchemy import and_, event, func, or_, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session as SQLAlchemySession, joinedload
+from sqlalchemy.orm import Session as SQLAlchemySession, joinedload, selectinload
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 
 from . import db, applications_collection
-from .models import User, Job, Application, Interview, InterviewFeedback, InterviewQuestionSet, FeedbackTicket, FeedbackResponse, FeedbackSettings, SavedJob
+from .models import (
+    Application,
+    DemoActivity,
+    DemoNotification,
+    FeedbackResponse,
+    FeedbackSettings,
+    FeedbackTicket,
+    HiringManagerDecision,
+    HiringManagerInterviewReview,
+    HiringManagerMessage,
+    HiringManagerTask,
+    Interview,
+    InterviewFeedback,
+    InterviewQuestionSet,
+    Job,
+    SavedJob,
+    User,
+)
 from .utils import allowed_file, evaluate_cv, extract_score, generate_interview_questions, generate_interview_followup, evaluate_interview_transcript, analyze_feedback_sentiment, generate_feedback, convert_keys_to_strings, extract_resume_text, rank_resume_comparison, evaluate_interview_response
 from .storage import check_object_storage, delete_upload, read_upload, save_upload, uploaded_bytes_response, uploaded_media_url
 
 main = Blueprint('main', __name__)
+
+_LOGIN_ATTEMPTS = {}
+
+
+def _password_is_strong(password):
+    return (
+        len(password) >= 12
+        and re.search(r'[a-z]', password)
+        and re.search(r'[A-Z]', password)
+        and re.search(r'[0-9]', password)
+        and re.search(r'[^A-Za-z0-9]', password)
+    )
+
+
+def _login_attempt_key(email):
+    ip = request.headers.get('X-Forwarded-For', request.remote_addr or 'unknown').split(',', 1)[0].strip()
+    return ip, email.strip().lower()
+
+
+def _login_is_locked(email):
+    key = _login_attempt_key(email)
+    cutoff = time.monotonic() - current_app.config['LOGIN_LOCKOUT_SECONDS']
+    attempts = [attempted_at for attempted_at in _LOGIN_ATTEMPTS.get(key, []) if attempted_at >= cutoff]
+    _LOGIN_ATTEMPTS[key] = attempts
+    return len(attempts) >= current_app.config['LOGIN_MAX_ATTEMPTS']
+
+
+def _record_login_failure(email):
+    key = _login_attempt_key(email)
+    cutoff = time.monotonic() - current_app.config['LOGIN_LOCKOUT_SECONDS']
+    attempts = [attempted_at for attempted_at in _LOGIN_ATTEMPTS.get(key, []) if attempted_at >= cutoff]
+    attempts.append(time.monotonic())
+    _LOGIN_ATTEMPTS[key] = attempts
+
+
+def _clear_login_attempts(email):
+    _LOGIN_ATTEMPTS.pop(_login_attempt_key(email), None)
 
 
 def get_model_or_404(model, identity):
@@ -52,7 +109,29 @@ def mongo_safe_insert(data):
 INTERVIEW_STATUSES = {'Scheduled', 'Completed', 'Cancelled', 'Rescheduled', 'No Show'}
 INTERVIEW_DECISIONS = {'Selected', 'Rejected', 'On Hold', 'Next Round'}
 AI_INTERVIEW_STATUSES = {'Invited', 'In Progress', 'Completed', 'Revoked'}
-APPLICATION_STATUSES = {'Applied', 'Under Review', 'Interview', 'Shortlisted', 'Next Round', 'Offered', 'Rejected', 'Withdrawn'}
+APPLICATION_STATUSES = {
+    'Applied', 'Under Review', 'On Hold', 'Interview', 'Interview Scheduled',
+    'Interview Completed', 'Shortlisted', 'Next Round', 'Selected',
+    'Offered', 'Rejected', 'Withdrawn',
+}
+HIRING_MANAGER_DECISION_STATUSES = {
+    'recommend_shortlist': 'Shortlisted',
+    'approve_next_round': 'Next Round',
+    'request_interview': None,
+    'request_recruiter_review': None,
+    'hold': 'On Hold',
+    'reject': 'Rejected',
+    'recommend_final_selection': 'Selected',
+}
+HIRING_MANAGER_DECISION_LABELS = {
+    'recommend_shortlist': 'Candidate recommended for shortlisting',
+    'approve_next_round': 'Candidate approved for the next round',
+    'request_interview': 'Additional interview requested',
+    'request_recruiter_review': 'Recruiter review requested',
+    'hold': 'Candidate placed on hold',
+    'reject': 'Candidate rejected by hiring manager',
+    'recommend_final_selection': 'Candidate recommended for final selection',
+}
 FEEDBACK_CATEGORIES = {
     'Platform Experience', 'Resume Screening', 'AI Interview Experience',
     'Recruiter Communication', 'Job Application Process', 'Technical Issues', 'Other',
@@ -582,6 +661,18 @@ def _parse_interview_payload(payload, existing=None):
 
 @main.before_app_request
 def load_user():
+    if 'csrf_token' not in session:
+        session['csrf_token'] = secrets.token_urlsafe(32)
+    if request.method in {'POST', 'PUT', 'PATCH', 'DELETE'} and not current_app.config.get('TESTING'):
+        supplied_token = request.headers.get('X-CSRF-Token') or request.form.get('csrf_token')
+        expected_token = session.get('csrf_token', '')
+        if not supplied_token or not hmac.compare_digest(str(supplied_token), str(expected_token)):
+            abort(403, description='Invalid or missing CSRF token.')
+        origin = request.headers.get('Origin')
+        if origin:
+            origin_url = urlparse(origin)
+            if origin_url.hostname != request.host.split(':', 1)[0]:
+                abort(403, description='Cross-origin request rejected.')
     user_id = session.get('user_id')
     if user_id:
         user = db.session.get(User, user_id)
@@ -595,7 +686,36 @@ def load_user():
 
 @main.context_processor
 def inject_user():
-    return {'user': g.user}
+    notification_count = 0
+    if g.user is not None:
+        notification_count = DemoNotification.query.filter_by(
+            user_id=g.user.id,
+            is_read=False,
+        ).count()
+    return {
+        'user': g.user,
+        'csrf_token': session.get('csrf_token', ''),
+        'demo_mode': current_app.config.get('DEMO_MODE', False),
+        'demo_notification_count': notification_count,
+    }
+
+
+@main.after_app_request
+def security_headers(response):
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    response.headers.setdefault('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
+    response.headers.setdefault(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net "
+        "https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net "
+        "https://cdnjs.cloudflare.com data:; img-src 'self' data: blob:; connect-src 'self'"
+    )
+    if current_app.config.get('APP_ENV') == 'production':
+        response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
+    return response
 
 
 def role_required(*allowed_roles):
@@ -831,8 +951,8 @@ def auth():
             if not all((first_name, last_name, email, phone_number, birthday, password)):
                 flash('Complete all required account fields.', 'danger')
                 return redirect(url_for('main.auth'))
-            if len(password) < 8:
-                flash('Password must be at least 8 characters.', 'danger')
+            if not _password_is_strong(password):
+                flash('Password must be 12+ characters and include uppercase, lowercase, number, and symbol.', 'danger')
                 return redirect(url_for('main.auth'))
             if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
                 flash('Enter a valid email address.', 'danger')
@@ -869,6 +989,10 @@ def auth():
             email = request.form.get('email', '').strip().lower()
             password = request.form.get('password', '')
 
+            if _login_is_locked(email):
+                flash('Too many unsuccessful login attempts. Try again later.', 'danger')
+                return redirect(url_for('main.auth'))
+
             user = User.query.filter_by(email=email).first()
             if user and not user.is_active:
                 flash('This account has been deactivated. Contact an administrator.', 'danger')
@@ -880,6 +1004,7 @@ def auth():
                     user.password = generate_password_hash(password)
                     db.session.commit()
             if user and password_matches:
+                _clear_login_attempts(email)
                 session['user_id'] = user.id
                 flash('Signin successful!', 'success')
                 role = getattr(user, 'role', 'recruiter')
@@ -891,12 +1016,13 @@ def auth():
                     return redirect(url_for('main.hiring_manager_dashboard'))
                 return redirect(url_for('main.dashboard'))
             else:
+                _record_login_failure(email)
                 flash('Invalid email or password.', 'danger')
                 return redirect(url_for('main.auth'))
 
     return render_template('sign.html')
 
-@main.route('/logout')
+@main.route('/logout', methods=['GET', 'POST'])
 def logout():
     session.clear()
     flash('You have been logged out.', 'success')
@@ -944,8 +1070,8 @@ def reset_password(token):
     if request.method == 'POST':
         password = request.form.get('password', '')
         confirm_password = request.form.get('confirm_password', '')
-        if len(password) < 8:
-            flash('Password must be at least 8 characters.', 'danger')
+        if not _password_is_strong(password):
+            flash('Password must be 12+ characters and include uppercase, lowercase, number, and symbol.', 'danger')
             return redirect(url_for('main.reset_password', token=token))
         if password != confirm_password:
             flash('Passwords do not match.', 'danger')
@@ -1072,11 +1198,11 @@ def admin_save_user():
         flash('Another account already uses this email.', 'danger')
         return redirect(url_for('main.admin_dashboard', section='users'))
     new_password = request.form.get('password', '')
-    if not user_id and len(new_password) < 8:
-        flash('A new user password must be at least 8 characters.', 'danger')
+    if not user_id and not _password_is_strong(new_password):
+        flash('A new user password must be 12+ characters and include uppercase, lowercase, number, and symbol.', 'danger')
         return redirect(url_for('main.admin_dashboard', section='users'))
-    if new_password and len(new_password) < 8:
-        flash('Password must be at least 8 characters.', 'danger')
+    if new_password and not _password_is_strong(new_password):
+        flash('Password must be 12+ characters and include uppercase, lowercase, number, and symbol.', 'danger')
         return redirect(url_for('main.admin_dashboard', section='users'))
     if new_password:
         user.password = generate_password_hash(new_password)
@@ -1285,14 +1411,24 @@ def student_jobs():
         job_terms = set(re.findall(r'[a-zA-Z][a-zA-Z+#.-]{2,}', job.description.lower()))
         overlap = len(profile_terms & job_terms)
         match_scores[job.id] = round(min(100, overlap / max(len(job_terms), 1) * 100)) if profile_terms else 0
+    page = request.args.get('page', 1, type=int)
+    per_page = 12
+    page = max(page, 1)
+    total_jobs = len(jobs)
+    jobs_page = jobs[(page - 1) * per_page:page * per_page]
+    total_pages = max(1, (total_jobs + per_page - 1) // per_page)
+    page = min(page, total_pages)
+    jobs_page = jobs[(page - 1) * per_page:page * per_page]
     return render_template(
         'student_jobs.html',
-        jobs=jobs,
+        jobs=jobs_page,
         filters=request.args,
         applied_job_ids=applied_job_ids,
         saved_job_ids=saved_job_ids,
         match_scores=match_scores,
         result_count=len(jobs),
+        page=page,
+        total_pages=total_pages,
     )
 
 
@@ -1374,6 +1510,19 @@ def student_apply(job_id):
             status_history=json.dumps([{'status': 'Applied', 'timestamp': datetime.utcnow().isoformat()}])
         )
         db.session.add(application)
+        application_recipients = {job.user_id}
+        if job.hiring_manager_id is not None:
+            application_recipients.add(job.hiring_manager_id)
+        for recipient_id in application_recipients:
+            recipient = db.session.get(User, recipient_id)
+            if recipient is not None:
+                db.session.add(DemoNotification(
+                    user_id=recipient.id,
+                    title='New candidate application',
+                    message=f'{g.user.first_name} {g.user.last_name} applied for {job.title}.',
+                    notification_type='application',
+                    is_demo=bool(recipient.is_demo),
+                ))
         db.session.commit()
 
         mongo_safe_insert({
@@ -1411,8 +1560,12 @@ def student_applications():
     else:
         sort = 'date'
         query = query.order_by(Application.timestamp.desc())
-    applications = query.all()
-    return render_template('student_applications.html', applications=applications, status_options=sorted(APPLICATION_STATUSES), selected_status=status_filter, selected_sort=sort)
+    pagination = query.paginate(
+        page=request.args.get('page', 1, type=int),
+        per_page=12,
+        error_out=False,
+    )
+    return render_template('student_applications.html', applications=pagination.items, pagination=pagination, status_options=sorted(APPLICATION_STATUSES), selected_status=status_filter, selected_sort=sort)
 
 
 @main.route('/student/interviews')
@@ -1848,9 +2001,14 @@ def recruiter_applications(forced_job_id=None):
     else:
         sort = 'date'
         query = query.order_by(Application.timestamp.desc())
-    applications = query.all()
+    pagination = query.paginate(
+        page=request.args.get('page', 1, type=int),
+        per_page=20,
+        error_out=False,
+    )
+    applications = pagination.items
     breakdown = {item: sum(1 for application in applications if ('Offered' if application.status == 'Accepted' else ('Under Review' if application.status == 'Pending' else application.status)) == item) for item in ('Applied', 'Under Review', 'Interview', 'Shortlisted', 'Next Round', 'Offered', 'Rejected')}
-    return render_template('recruiter_applications.html', applications=applications, jobs=jobs, selected_job=job_id, selected_status=status, selected_sort=sort, breakdown=breakdown)
+    return render_template('recruiter_applications.html', applications=applications, pagination=pagination, jobs=jobs, selected_job=job_id, selected_status=status, selected_sort=sort, breakdown=breakdown)
 
 
 @main.route('/recruiter/applications/<int:job_id>')
@@ -2201,11 +2359,26 @@ def student_interview(application_id):
 @role_required('student')
 def student_profile():
     if request.method == 'POST':
+        experience_value = request.form.get('experience_years', '').strip()
+        try:
+            experience_years = float(experience_value) if experience_value else None
+        except ValueError:
+            flash('Enter a valid number of years of experience.', 'danger')
+            return redirect(url_for('main.student_profile'))
+        if experience_years is not None and not 0 <= experience_years <= 60:
+            flash('Experience must be between 0 and 60 years.', 'danger')
+            return redirect(url_for('main.student_profile'))
+        location = request.form.get('location', g.user.location or '').strip()
+        if len(location) > 100:
+            flash('Location must be 100 characters or fewer.', 'danger')
+            return redirect(url_for('main.student_profile'))
         g.user.first_name = request.form.get('first_name', g.user.first_name)
         g.user.last_name = request.form.get('last_name', g.user.last_name)
         g.user.bio = request.form.get('bio', g.user.bio)
+        g.user.location = location or None
         g.user.skills = request.form.get('skills', g.user.skills)
         g.user.education = request.form.get('education', g.user.education)
+        g.user.experience_years = experience_years
         resume = request.files.get('resume')
         profile_photo = request.files.get('profile_photo')
         if resume and resume.filename:
@@ -2244,6 +2417,17 @@ def create_job():
         job_type = request.form.get('job_type', 'Full-time').strip()
         job_role = request.form.get('job_role', 'General').strip()
         manager_id = request.form.get('hiring_manager_id', type=int)
+        required_skills = request.form.get('required_skills', '').strip()
+        minimum_qualification = request.form.get('minimum_qualification', '').strip()
+        number_of_openings = request.form.get('number_of_openings', 1, type=int) or 1
+        deadline_value = request.form.get('application_deadline', '').strip()
+        application_deadline = None
+        if deadline_value:
+            try:
+                application_deadline = datetime.strptime(deadline_value, '%Y-%m-%d')
+            except ValueError:
+                flash('Enter a valid application deadline.', 'danger')
+                return redirect(url_for('main.create_job'))
         hiring_manager = _resolve_hiring_manager(g.user, manager_id)
         if manager_id and hiring_manager is None:
             flash('Choose an active hiring manager from the available list.', 'warning')
@@ -2262,6 +2446,10 @@ def create_job():
             job_role=job_role or 'General',
             user_id=g.user.id,
             hiring_manager_id=hiring_manager.id if hiring_manager else None,
+            required_skills=required_skills or None,
+            minimum_qualification=minimum_qualification or None,
+            number_of_openings=max(1, min(number_of_openings, 100)),
+            application_deadline=application_deadline,
         )
         db.session.add(new_job)
         db.session.commit()
@@ -2291,6 +2479,9 @@ def edit_job(job_id):
         description = request.form.get('description', '').strip()
         salary = request.form.get('salary', '').strip()
         job_role = request.form.get('job_role', job.job_role or 'General').strip()
+        required_skills = request.form.get('required_skills', '').strip()
+        minimum_qualification = request.form.get('minimum_qualification', '').strip()
+        number_of_openings = request.form.get('number_of_openings', 1, type=int) or 1
         manager_id = request.form.get('hiring_manager_id', type=int)
         hiring_manager = _resolve_hiring_manager(g.user, manager_id)
         if manager_id and hiring_manager is None:
@@ -2302,6 +2493,9 @@ def edit_job(job_id):
         job.title, job.location, job.experience = title, location, experience
         job.description, job.salary, job.job_role = description, salary, job_role
         job.job_type = request.form.get('job_type', job.job_type or 'Full-time').strip() or 'Full-time'
+        job.required_skills = required_skills or None
+        job.minimum_qualification = minimum_qualification or None
+        job.number_of_openings = max(1, min(number_of_openings, 100))
         job.hiring_manager_id = hiring_manager.id if hiring_manager else None
         db.session.commit()
         flash('Job updated successfully!', 'success')
@@ -2347,8 +2541,8 @@ def settings():
             password_matches = check_password_hash(user.password, current_password) if user.password.startswith(('scrypt:', 'pbkdf2:')) else user.password == current_password
             if not password_matches:
                 flash('The current password is incorrect.', 'danger')
-            elif len(new_password) < 8:
-                flash('New password must be at least 8 characters.', 'danger')
+            elif not _password_is_strong(new_password):
+                flash('New password must be 12+ characters and include uppercase, lowercase, number, and symbol.', 'danger')
             elif new_password != confirm_password:
                 flash('New passwords do not match.', 'danger')
             else:
@@ -2716,18 +2910,132 @@ def dashboard():
 @main.route('/hiring-manager/dashboard')
 @role_required('hiring_manager')
 def hiring_manager_dashboard():
-    jobs = Job.query.filter_by(hiring_manager_id=g.user.id).order_by(Job.title.asc()).all()
-    applications = (Application.query.join(Job)
-                    .filter(Job.hiring_manager_id == g.user.id)
-                    .options(joinedload(Application.user), joinedload(Application.job))
-                    .order_by(Application.timestamp.desc()).all())
-    interviews = (Interview.query.join(Application).join(Job)
-                  .filter(Job.hiring_manager_id == g.user.id, Interview.question_set_id.isnot(None))
-                  .options(
-                      joinedload(Interview.application).joinedload(Application.user),
-                      joinedload(Interview.application).joinedload(Application.job),
-                  )
-                  .order_by(Interview.scheduled_at.desc()).all())
+    jobs = (Job.query.filter_by(hiring_manager_id=g.user.id)
+            .options(joinedload(Job.recruiter))
+            .order_by(Job.title.asc()).all())
+    job_ids = {job.id for job in jobs}
+    job_filter_raw = request.args.get('job_id', '').strip()
+    if job_filter_raw and not job_filter_raw.isdigit():
+        abort(400, description='Choose a valid assigned job.')
+    job_id = int(job_filter_raw) if job_filter_raw else None
+    if job_id is not None and job_id not in job_ids:
+        abort(404)
+
+    start_raw = request.args.get('date_from', '').strip()
+    end_raw = request.args.get('date_to', '').strip()
+    try:
+        date_from = date.fromisoformat(start_raw) if start_raw else None
+        date_to = date.fromisoformat(end_raw) if end_raw else None
+    except ValueError:
+        abort(400, description='Use valid dates for the analytics range.')
+    if date_from and date_to and date_from > date_to:
+        abort(400, description='The start date must be on or before the end date.')
+
+    application_query = (
+        Application.query.join(Job).join(Application.user)
+        .filter(Job.hiring_manager_id == g.user.id)
+        .options(
+            joinedload(Application.user),
+            joinedload(Application.job).joinedload(Job.recruiter),
+            selectinload(Application.hiring_manager_decisions).joinedload(HiringManagerDecision.manager),
+        )
+    )
+    if job_id is not None:
+        application_query = application_query.filter(Application.job_id == job_id)
+
+    candidate_search = request.args.get('candidate', '').strip()[:100]
+    skill_filter = request.args.get('skill', '').strip()[:80]
+    status_filter = request.args.get('status', '').strip()
+    experience_filter = request.args.get('experience', '').strip()
+    if candidate_search:
+        search_pattern = f'%{candidate_search}%'
+        application_query = application_query.filter(or_(
+            User.first_name.ilike(search_pattern),
+            User.last_name.ilike(search_pattern),
+            (User.first_name + ' ' + User.last_name).ilike(search_pattern),
+        ))
+    if skill_filter:
+        application_query = application_query.filter(User.skills.ilike(f'%{skill_filter}%'))
+    if status_filter:
+        if status_filter not in APPLICATION_STATUSES:
+            abort(400, description='Choose a valid application status.')
+        application_query = application_query.filter(Application.status == status_filter)
+    if experience_filter == 'fresher':
+        application_query = application_query.filter(
+            or_(User.experience_years.is_(None), User.experience_years < 1)
+        )
+    elif experience_filter == '1-3':
+        application_query = application_query.filter(
+            User.experience_years >= 1, User.experience_years < 3
+        )
+    elif experience_filter == '3plus':
+        application_query = application_query.filter(User.experience_years >= 3)
+    elif experience_filter:
+        abort(400, description='Choose a valid experience range.')
+
+    sort = request.args.get('sort', 'newest')
+    if sort == 'score_desc':
+        application_query = application_query.order_by(Application.ai_score.desc(), Application.timestamp.desc())
+    elif sort == 'score_asc':
+        application_query = application_query.order_by(Application.ai_score.asc(), Application.timestamp.desc())
+    elif sort == 'oldest':
+        application_query = application_query.order_by(Application.timestamp.asc())
+    elif sort == 'newest':
+        application_query = application_query.order_by(Application.timestamp.desc())
+    else:
+        abort(400, description='Choose a valid candidate sort order.')
+
+    try:
+        page = max(1, int(request.args.get('page', '1')))
+        per_page = int(request.args.get('per_page', '20'))
+    except (TypeError, ValueError):
+        abort(400, description='Use a valid page and page size.')
+    if per_page not in {10, 20, 50}:
+        abort(400, description='Page size must be 10, 20, or 50.')
+    pagination = application_query.paginate(page=page, per_page=per_page, error_out=False)
+
+    assigned_applications = Application.query.join(Job).filter(
+        Job.hiring_manager_id == g.user.id
+    )
+    total_candidates = assigned_applications.with_entities(Application.user_id).distinct().count()
+    metrics = {
+        'assigned_jobs': len(jobs),
+        'candidates': total_candidates,
+        'pending_reviews': assigned_applications.filter(
+            Application.status.in_({'Applied', 'Under Review', 'On Hold'})
+        ).count(),
+        'shortlisted': assigned_applications.filter(
+            Application.status.in_({'Shortlisted', 'Next Round'})
+        ).count(),
+        'awaiting_decision': assigned_applications.filter(
+            Application.status.in_({'Interview Completed', 'Selected'})
+        ).count(),
+        'selected': assigned_applications.filter(
+            Application.status.in_({'Selected', 'Offered'})
+        ).count(),
+    }
+
+    interviews_query = (
+        Interview.query.join(Application).join(Job)
+        .filter(Job.hiring_manager_id == g.user.id)
+    )
+    metrics['interviews_scheduled'] = interviews_query.filter(
+        Interview.status.in_({'Invited', 'Scheduled', 'Rescheduled', 'In Progress'})
+    ).count()
+    metrics['interviews_completed'] = interviews_query.filter(Interview.status == 'Completed').count()
+    interviews = (interviews_query.options(
+        joinedload(Interview.application).joinedload(Application.user),
+        joinedload(Interview.application).joinedload(Application.job).joinedload(Job.recruiter),
+        selectinload(Interview.hiring_manager_reviews),
+    ).order_by(Interview.scheduled_at.asc()).limit(12).all())
+    review_map = {
+        interview.id: next(
+            (review for review in interview.hiring_manager_reviews if review.manager_id == g.user.id),
+            None,
+        )
+        for interview in interviews
+    }
+
     application_counts = dict(
         db.session.query(Application.job_id, func.count(Application.id))
         .join(Job)
@@ -2735,13 +3043,780 @@ def hiring_manager_dashboard():
         .group_by(Application.job_id)
         .all()
     )
+    tasks = (HiringManagerTask.query.filter_by(manager_id=g.user.id, status='Open')
+             .options(
+                 joinedload(HiringManagerTask.job),
+                 joinedload(HiringManagerTask.application).joinedload(Application.user),
+             )
+             .order_by(HiringManagerTask.due_at.asc().nullslast(), HiringManagerTask.created_at.desc())
+             .limit(20).all())
+    messages = (HiringManagerMessage.query.join(Job)
+                .filter(
+                    Job.hiring_manager_id == g.user.id,
+                    or_(
+                        HiringManagerMessage.sender_id == g.user.id,
+                        HiringManagerMessage.recipient_id == g.user.id,
+                    ),
+                )
+                .options(
+                    joinedload(HiringManagerMessage.job),
+                    joinedload(HiringManagerMessage.application).joinedload(Application.user),
+                    joinedload(HiringManagerMessage.sender),
+                    joinedload(HiringManagerMessage.recipient),
+                )
+                .order_by(HiringManagerMessage.created_at.desc()).limit(20).all())
+    notifications = (DemoNotification.query.filter_by(user_id=g.user.id)
+                     .order_by(DemoNotification.created_at.desc()).limit(10).all())
+    activities = (DemoActivity.query.filter_by(actor_user_id=g.user.id)
+                  .order_by(DemoActivity.created_at.desc()).limit(8).all())
+
+    analytics_query = Application.query.join(Job).filter(Job.hiring_manager_id == g.user.id)
+    if job_id is not None:
+        analytics_query = analytics_query.filter(Application.job_id == job_id)
+    if date_from:
+        analytics_query = analytics_query.filter(
+            Application.timestamp >= datetime.combine(date_from, datetime.min.time())
+        )
+    if date_to:
+        analytics_query = analytics_query.filter(
+            Application.timestamp < datetime.combine(date_to + timedelta(days=1), datetime.min.time())
+        )
+    analytics_rows = analytics_query.with_entities(
+        Application.status, Application.status_history
+    ).all()
+    status_counts = {}
+    stage_durations = []
+    for application_status, raw_history in analytics_rows:
+        status_counts[application_status] = status_counts.get(application_status, 0) + 1
+        try:
+            history = json.loads(raw_history or '[]')
+        except (TypeError, ValueError):
+            history = []
+        if not isinstance(history, list):
+            continue
+        parsed_times = []
+        for entry in history:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                parsed_times.append(datetime.fromisoformat(entry['timestamp']))
+            except (KeyError, TypeError, ValueError):
+                continue
+        stage_durations.extend(
+            max(0, (current - previous).total_seconds() / 86400)
+            for previous, current in zip(parsed_times, parsed_times[1:])
+        )
+    total_analytics_applications = len(analytics_rows)
+    reviewed_count = sum(count for status, count in status_counts.items() if status != 'Applied')
+    shortlisted_count = status_counts.get('Shortlisted', 0) + status_counts.get('Next Round', 0)
+    selected_count = status_counts.get('Selected', 0) + status_counts.get('Offered', 0)
+    analytics = {
+        'applications': total_analytics_applications,
+        'review_completion': round(reviewed_count / total_analytics_applications * 100) if total_analytics_applications else 0,
+        'shortlisting_rate': round(shortlisted_count / total_analytics_applications * 100) if total_analytics_applications else 0,
+        'selection_rate': round(selected_count / total_analytics_applications * 100) if total_analytics_applications else 0,
+        'average_stage_days': round(sum(stage_durations) / len(stage_durations), 1) if stage_durations else None,
+        'status_counts': sorted(status_counts.items(), key=lambda item: item[0]),
+    }
+    analytics_interviews = (Interview.query.join(Application).join(Job)
+                            .filter(Job.hiring_manager_id == g.user.id))
+    if job_id is not None:
+        analytics_interviews = analytics_interviews.filter(Application.job_id == job_id)
+    if date_from:
+        analytics_interviews = analytics_interviews.filter(
+            Interview.scheduled_at >= datetime.combine(date_from, datetime.min.time())
+        )
+    if date_to:
+        analytics_interviews = analytics_interviews.filter(
+            Interview.scheduled_at < datetime.combine(date_to + timedelta(days=1), datetime.min.time())
+        )
+    interview_statuses = [status for (status,) in analytics_interviews.with_entities(Interview.status).all()]
+    completed_interviews = sum(status == 'Completed' for status in interview_statuses)
+    analytics['interview_completion'] = (
+        round(completed_interviews / len(interview_statuses) * 100) if interview_statuses else 0
+    )
+    analytics['pending_decisions'] = metrics['awaiting_decision']
+    analytics['jobs_over_time'] = {}
+    analytics_jobs = [job for job in jobs if job_id is None or job.id == job_id]
+    for job in analytics_jobs:
+        if date_from and job.date_posted.date() < date_from:
+            continue
+        if date_to and job.date_posted.date() > date_to:
+            continue
+        month = job.date_posted.strftime('%Y-%m')
+        analytics['jobs_over_time'][month] = analytics['jobs_over_time'].get(month, 0) + 1
+    analytics['jobs_over_time'] = sorted(analytics['jobs_over_time'].items())
+
+    pending_evaluations = interviews_query.filter(Interview.status == 'Completed').outerjoin(
+        HiringManagerInterviewReview,
+        and_(
+            HiringManagerInterviewReview.interview_id == Interview.id,
+            HiringManagerInterviewReview.manager_id == g.user.id,
+        ),
+    ).filter(HiringManagerInterviewReview.id.is_(None)).count()
+    pending_messages = HiringManagerMessage.query.join(Job).filter(
+        Job.hiring_manager_id == g.user.id,
+        HiringManagerMessage.sender_id == g.user.id,
+        HiringManagerMessage.status == 'Pending',
+    ).count()
+    deadline_reminders = Job.query.filter(
+        Job.hiring_manager_id == g.user.id,
+        Job.is_open.is_(True),
+        Job.application_deadline.isnot(None),
+        Job.application_deadline >= datetime.utcnow(),
+        Job.application_deadline <= datetime.utcnow() + timedelta(days=7),
+    ).count()
+    alerts = [
+        {'title': 'New applications', 'count': assigned_applications.filter(
+            Application.timestamp >= datetime.utcnow() - timedelta(days=7)
+        ).count(), 'anchor': '#candidates'},
+        {'title': 'Candidates awaiting review', 'count': metrics['pending_reviews'], 'anchor': '#candidates'},
+        {'title': 'Upcoming interviews', 'count': interviews_query.filter(
+            Interview.status.in_({'Scheduled', 'Rescheduled', 'Invited'}),
+            Interview.scheduled_at >= datetime.utcnow(),
+        ).count(), 'anchor': '#interviews'},
+        {'title': 'Pending interview evaluations', 'count': pending_evaluations, 'anchor': '#interviews'},
+        {'title': 'Recruiter messages awaiting response', 'count': pending_messages, 'anchor': '#collaboration'},
+        {'title': 'Job deadlines within 7 days', 'count': deadline_reminders, 'anchor': '#jobs'},
+        {'title': 'Unread notifications', 'count': DemoNotification.query.filter_by(
+            user_id=g.user.id, is_read=False
+        ).count(), 'anchor': '#notifications'},
+    ]
     return render_template(
         'hiring_manager_dashboard.html',
         jobs=jobs,
         application_counts=application_counts,
+        applications=pagination.items,
+        pagination=pagination,
+        interviews=interviews,
+        review_map=review_map,
+        metrics=metrics,
+        analytics=analytics,
+        tasks=tasks,
+        messages=messages,
+        notifications=notifications,
+        activities=activities,
+        alerts=alerts,
+        pending_evaluations=pending_evaluations,
+        pending_messages=pending_messages,
+        candidate_search=candidate_search,
+        skill_filter=skill_filter,
+        status_filter=status_filter,
+        experience_filter=experience_filter,
+        selected_job_id=job_id,
+        selected_sort=sort,
+        selected_per_page=per_page,
+        date_from=start_raw,
+        date_to=end_raw,
+        statuses=sorted(APPLICATION_STATUSES),
+    )
+
+
+def _hiring_manager_job_or_403(job_id):
+    job = get_model_or_404(Job, job_id)
+    if job.hiring_manager_id != g.user.id:
+        abort(403)
+    return job
+
+
+def _hiring_manager_application_or_403(application_id):
+    application = get_model_or_404(Application, application_id)
+    if application.job.hiring_manager_id != g.user.id:
+        abort(403)
+    return application
+
+
+def _manager_skill_list(value):
+    if isinstance(value, list):
+        values = value
+    else:
+        raw = str(value or '').strip()
+        try:
+            parsed = json.loads(raw)
+            values = parsed if isinstance(parsed, list) else re.split(r'[,;\n]+', raw)
+        except (TypeError, ValueError):
+            values = re.split(r'[,;\n]+', raw)
+    return [str(item).strip() for item in values if str(item).strip()]
+
+
+def _manager_recruitment_skill_match(candidate_skills, job_skills):
+    candidate_values = _manager_skill_list(candidate_skills)
+    required_values = _manager_skill_list(job_skills)
+    normalized = {skill.casefold() for skill in candidate_values}
+    matching = [skill for skill in required_values if skill.casefold() in normalized]
+    missing = [skill for skill in required_values if skill.casefold() not in normalized]
+    return matching, missing
+
+
+def _manager_experience_match(experience_years, requirement):
+    if experience_years is None:
+        return 'Candidate experience is not provided.'
+    ranges = re.findall(
+        r'(\d+(?:\.\d+)?)\s*(?:-|to|–)\s*(\d+(?:\.\d+)?)',
+        str(requirement or ''),
+        flags=re.IGNORECASE,
+    )
+    if ranges:
+        minimum, maximum = map(float, ranges[0])
+        if minimum <= experience_years <= maximum:
+            return f'{experience_years:g} reported years fall within the listed {minimum:g}–{maximum:g} year range.'
+        return f'{experience_years:g} reported years are outside the listed {minimum:g}–{maximum:g} year range; verify context.'
+    return (
+        f'{experience_years:g} reported years; the job uses a qualitative "{requirement}" level, '
+        'so verify fit against the role criteria.'
+    )
+
+
+def _manager_education_match(education, qualification):
+    if not education or not qualification:
+        return 'Candidate education or job qualification is not provided.'
+    options = [
+        item.strip().casefold()
+        for item in re.split(r'[,/]|\bor\b', qualification, flags=re.IGNORECASE)
+        if item.strip()
+    ]
+    if any(option in education.casefold() for option in options):
+        return 'Candidate education contains a listed qualification.'
+    return 'No listed qualification was found in the candidate profile; review equivalent credentials manually.'
+
+
+def _record_hiring_manager_decision(application, action, reason, interview=None, legacy_action=None):
+    if action not in HIRING_MANAGER_DECISION_STATUSES:
+        abort(400, description='Choose a valid hiring recommendation.')
+    if action == 'reject' and not reason:
+        abort(400, description='A reason is required before rejecting a candidate.')
+    target_status = HIRING_MANAGER_DECISION_STATUSES[action] or application.status
+    latest = (HiringManagerDecision.query.filter_by(
+        application_id=application.id,
+        manager_id=g.user.id,
+    ).order_by(HiringManagerDecision.created_at.desc()).first())
+    if latest and latest.action == action and latest.reason == (reason or None) and latest.new_status == target_status:
+        return False
+    if application.status in {'Rejected', 'Withdrawn', 'Offered'}:
+        abort(409, description='This application is in a terminal state and cannot be changed by a hiring manager.')
+
+    previous_status = application.status
+    if target_status:
+        _set_application_status(application, target_status)
+    db.session.add(HiringManagerDecision(
+        application=application,
+        manager_id=g.user.id,
+        action=action,
+        previous_status=previous_status,
+        new_status=target_status or previous_status,
+        reason=reason or None,
+        is_demo=bool(g.user.is_demo),
+    ))
+    db.session.add(DemoActivity(
+        actor_user_id=g.user.id,
+        action=f"{HIRING_MANAGER_DECISION_LABELS[action]} for {application.job.title}",
+        entity_type='application',
+        entity_id=application.id,
+        is_demo=bool(g.user.is_demo),
+    ))
+    recipients = {application.job.user_id}
+    if HIRING_MANAGER_DECISION_STATUSES[action] is not None:
+        recipients.add(application.user_id)
+    for recipient_id in recipients:
+        recipient = db.session.get(User, recipient_id)
+        db.session.add(DemoNotification(
+            user_id=recipient_id,
+            title=HIRING_MANAGER_DECISION_LABELS[action],
+            message=f'{application.user.first_name} {application.user.last_name} — {application.job.title}.',
+            notification_type='hiring_decision',
+            is_read=False,
+            is_demo=bool(recipient.is_demo) if recipient else bool(g.user.is_demo),
+        ))
+    if interview is not None:
+        interview.recommendation = legacy_action or action
+        interview.recruiter_feedback = reason or None
+    db.session.commit()
+    return True
+
+
+@main.route('/hiring-manager/jobs/<int:job_id>')
+@role_required('hiring_manager')
+def hiring_manager_job_pipeline(job_id):
+    job = _hiring_manager_job_or_403(job_id)
+    applications = (Application.query.filter_by(job_id=job.id)
+                    .options(
+                        joinedload(Application.user),
+                        selectinload(Application.hiring_manager_decisions),
+                    )
+                    .order_by(Application.timestamp.desc()).all())
+    interview_counts = dict(
+        db.session.query(Interview.application_id, func.count(Interview.id))
+        .join(Application)
+        .filter(Application.job_id == job.id)
+        .group_by(Interview.application_id)
+        .all()
+    )
+    counts = {}
+    for application in applications:
+        counts[application.status] = counts.get(application.status, 0) + 1
+    interviews = (Interview.query.join(Application).filter(Application.job_id == job.id)
+                  .options(joinedload(Interview.application).joinedload(Application.user))
+                  .order_by(Interview.scheduled_at.desc()).all())
+    return render_template(
+        'hiring_manager_job.html',
+        job=job,
         applications=applications,
+        interview_counts=interview_counts,
+        counts=counts,
         interviews=interviews,
     )
+
+
+@main.route('/hiring-manager/applications/<int:application_id>')
+@role_required('hiring_manager')
+def hiring_manager_application_review(application_id):
+    application = (Application.query.options(
+        joinedload(Application.user),
+        joinedload(Application.job).joinedload(Job.recruiter),
+        selectinload(Application.hiring_manager_decisions).joinedload(HiringManagerDecision.manager),
+        selectinload(Application.interviews).selectinload(Interview.hiring_manager_reviews),
+    ).filter(Application.id == application_id).first())
+    if application is None:
+        abort(404)
+    if application.job.hiring_manager_id != g.user.id:
+        abort(403)
+    matching_skills, missing_skills = _manager_recruitment_skill_match(
+        application.user.skills, application.job.required_skills
+    )
+    if application.matching_skills:
+        matching_skills = _manager_skill_list(application.matching_skills)
+    if application.missing_skills:
+        missing_skills = _manager_skill_list(application.missing_skills)
+    decisions = application.hiring_manager_decisions
+    reviews = [review for interview in application.interviews
+               for review in interview.hiring_manager_reviews
+               if review.manager_id == g.user.id]
+    messages = (HiringManagerMessage.query.filter_by(application_id=application.id)
+                .options(
+                    joinedload(HiringManagerMessage.sender),
+                    joinedload(HiringManagerMessage.response_author),
+                )
+                .order_by(HiringManagerMessage.created_at.desc()).all())
+    return render_template(
+        'hiring_manager_candidate.html',
+        application=application,
+        matching_skills=matching_skills,
+        missing_skills=missing_skills,
+        decisions=decisions,
+        reviews=reviews,
+        messages=messages,
+        skill_values=_manager_skill_list(application.user.skills),
+        experience_match=_manager_experience_match(
+            application.user.experience_years, application.job.experience
+        ),
+        education_match=_manager_education_match(
+            application.user.education, application.job.minimum_qualification
+        ),
+        score_percent=round(
+            min(100, max(0, (application.ai_score or 0) * (100 if (application.ai_score or 0) <= 1 else 1)))
+        ),
+    )
+
+
+@main.route('/hiring-manager/applications/<int:application_id>/decision', methods=['POST'])
+@role_required('hiring_manager')
+def hiring_manager_application_decision(application_id):
+    application = _hiring_manager_application_or_403(application_id)
+    action = request.form.get('action', '').strip()
+    if action not in HIRING_MANAGER_DECISION_STATUSES:
+        abort(400, description='Choose a valid hiring recommendation.')
+    reason = request.form.get('reason', '').strip()
+    if len(reason) > 2000:
+        abort(400, description='Decision notes must be 2,000 characters or fewer.')
+    if action == 'reject' and not reason:
+        abort(400, description='A reason is required before rejecting a candidate.')
+    if not _record_hiring_manager_decision(application, action, reason):
+        flash('This recommendation has already been recorded.', 'info')
+        return redirect(url_for('main.hiring_manager_dashboard', _anchor='decisions'))
+    flash('Hiring recommendation saved and the recruiter was notified. AI scores remain advisory.', 'success')
+    return redirect(url_for('main.hiring_manager_dashboard', _anchor='decisions'))
+
+
+@main.route('/hiring-manager/applications/<int:application_id>/messages', methods=['POST'])
+@role_required('hiring_manager')
+def hiring_manager_application_message(application_id):
+    application = _hiring_manager_application_or_403(application_id)
+    body = request.form.get('body', '').strip()
+    message_type = request.form.get('message_type', 'comment').strip()
+    if not body or len(body) > 4000:
+        abort(400, description='Enter a message of up to 4,000 characters.')
+    if message_type not in {'comment', 'request_information', 'interview_feedback', 'suitability'}:
+        abort(400, description='Choose a valid collaboration message type.')
+    recruiter = application.job.recruiter
+    message = HiringManagerMessage(
+        job_id=application.job_id,
+        application_id=application.id,
+        sender_id=g.user.id,
+        recipient_id=recruiter.id,
+        body=body,
+        message_type=message_type,
+        is_demo=bool(g.user.is_demo),
+    )
+    db.session.add(message)
+    db.session.add(DemoNotification(
+        user_id=recruiter.id,
+        title='Hiring manager message',
+        message=f'{g.user.first_name} {g.user.last_name} sent a message about {application.job.title}.',
+        notification_type='manager_message',
+        is_demo=bool(recruiter.is_demo),
+    ))
+    db.session.commit()
+    flash('Message sent to the assigned recruiter.', 'success')
+    return redirect(url_for('main.hiring_manager_application_review', application_id=application.id))
+
+
+@main.route('/hiring-manager/interviews/<int:interview_id>/feedback', methods=['POST'])
+@role_required('hiring_manager')
+def hiring_manager_interview_feedback(interview_id):
+    interview = get_model_or_404(Interview, interview_id)
+    if interview.application.job.hiring_manager_id != g.user.id:
+        abort(403)
+    if interview.status != 'Completed':
+        abort(400, description='Interview feedback can only be submitted after the interview is completed.')
+    rating_fields = ('technical_knowledge', 'problem_solving', 'communication', 'role_suitability')
+    try:
+        ratings = {field: int(request.form.get(field, '')) for field in rating_fields}
+    except (TypeError, ValueError):
+        abort(400, description='Provide a 1–5 rating for every evaluation category.')
+    if any(value < 1 or value > 5 for value in ratings.values()):
+        abort(400, description='Evaluation ratings must be between 1 and 5.')
+    recommendation = request.form.get('recommendation', '').strip()
+    allowed_recommendations = {'Recommend', 'Next Round', 'Request another interview', 'Hold', 'Do not recommend'}
+    if recommendation not in allowed_recommendations:
+        abort(400, description='Choose a valid interview recommendation.')
+    comments = request.form.get('comments', '').strip()
+    if not comments or len(comments) > 4000:
+        abort(400, description='Enter interview feedback of up to 4,000 characters.')
+    review = HiringManagerInterviewReview.query.filter_by(
+        interview_id=interview.id,
+        manager_id=g.user.id,
+    ).first()
+    if review is None:
+        review = HiringManagerInterviewReview(
+            interview_id=interview.id,
+            manager_id=g.user.id,
+            is_demo=bool(g.user.is_demo),
+        )
+        db.session.add(review)
+    for field, rating in ratings.items():
+        setattr(review, field, rating)
+    review.recommendation = recommendation
+    review.comments = comments
+    db.session.commit()
+    flash('Interview evaluation saved.', 'success')
+    return redirect(url_for('main.hiring_manager_dashboard', _anchor='interviews'))
+
+
+@main.route('/hiring-manager/applications/<int:application_id>/interviews', methods=['POST'])
+@role_required('hiring_manager')
+def hiring_manager_schedule_interview(application_id):
+    application = _hiring_manager_application_or_403(application_id)
+    if application.status in {'Rejected', 'Withdrawn', 'Offered'}:
+        abort(409, description='This application cannot be scheduled for another interview.')
+    interview_type = request.form.get('interview_type', 'Live Interview').strip()
+    question_set = None
+    if interview_type == 'AI Interview':
+        question_set = (InterviewQuestionSet.query.filter_by(
+            job_id=application.job_id,
+            is_active=True,
+        ).order_by(InterviewQuestionSet.created_at.desc()).first())
+        if question_set is None:
+            flash('A finalized interview question set is required before scheduling an AI interview.', 'warning')
+            return redirect(url_for('main.hiring_manager_application_review', application_id=application.id))
+    if interview_type not in {'AI Interview', 'Live Interview'}:
+        abort(400, description='Choose AI Interview or Live Interview.')
+    interview_round = request.form.get('interview_round', 'Screening').strip()
+    if interview_round not in {'Screening', 'Technical', 'Behavioral', 'Final', 'Coding', 'HR'}:
+        abort(400, description='Choose a valid interview round.')
+    payload = request.form.to_dict()
+    payload['interviewer_names'] = payload.get('interviewer_names', '').strip() or (
+        f'{g.user.first_name} {g.user.last_name}' if interview_type == 'Live Interview' else ''
+    )
+    try:
+        interview = _create_scheduled_interview(application, application.job, payload, question_set)
+    except ValueError as error:
+        flash(str(error), 'warning')
+        return redirect(url_for('main.hiring_manager_application_review', application_id=application.id))
+
+    question_text = request.form.get('questions', '').strip()
+    if question_text and interview_type == 'Live Interview':
+        interview.questions = json.dumps([
+            line.strip() for line in question_text.splitlines() if line.strip()
+        ][:20])
+    interview.interview_round = interview_round
+    _set_application_status(application, 'Interview Scheduled')
+    recruiter = application.job.recruiter
+    for recipient in (application.user, recruiter):
+        db.session.add(DemoNotification(
+            user_id=recipient.id,
+            title='Interview scheduled',
+            message=f'{application.job.title} interview scheduled for {interview.scheduled_at:%b %d, %Y at %H:%M} UTC.',
+            notification_type='interview_schedule',
+            is_demo=bool(recipient.is_demo),
+        ))
+    db.session.commit()
+    _notify_interview(
+        interview,
+        f'Interview scheduled: {application.job.title}',
+        f'Your {interview.interview_type} for {application.job.title} is scheduled for '
+        f'{interview.scheduled_at:%B %d, %Y at %H:%M} UTC for {interview.duration_minutes} minutes.'
+        + (f' Meeting link: {interview.meeting_link}' if interview.meeting_link else ''),
+    )
+    flash('Interview scheduled and candidate/recruiter notifications were created.', 'success')
+    return redirect(url_for('main.hiring_manager_application_review', application_id=application.id))
+
+
+@main.route('/hiring-manager/compare')
+@role_required('hiring_manager')
+def hiring_manager_compare():
+    raw_ids = request.args.getlist('application_ids')
+    if not 2 <= len(raw_ids) <= 4 or any(not item.isdigit() for item in raw_ids):
+        abort(400, description='Select two to four candidates to compare.')
+    application_ids = list(dict.fromkeys(int(item) for item in raw_ids))
+    if not 2 <= len(application_ids) <= 4:
+        abort(400, description='Select two to four different candidates to compare.')
+    applications = (Application.query.filter(Application.id.in_(application_ids))
+                    .options(
+                        joinedload(Application.user),
+                        joinedload(Application.job).joinedload(Job.recruiter),
+                        selectinload(Application.interviews).selectinload(Interview.hiring_manager_reviews),
+                    ).all())
+    if len(applications) != len(application_ids):
+        abort(404)
+    if any(application.job.hiring_manager_id != g.user.id for application in applications):
+        abort(403)
+    if len({application.job_id for application in applications}) != 1:
+        abort(400, description='Candidates can only be compared for the same job.')
+    for application in applications:
+        application.manager_matching, application.manager_missing = _manager_recruitment_skill_match(
+            application.user.skills, application.job.required_skills
+        )
+        completed_interviews = [
+            item for item in application.interviews
+            if item.status == 'Completed'
+        ]
+        application.manager_interview_score = (
+            round(sum(item.overall_score or 0 for item in completed_interviews) / len(completed_interviews), 1)
+            if completed_interviews else None
+        )
+        application.manager_review = next((
+            review for interview in application.interviews
+            for review in interview.hiring_manager_reviews
+            if review.manager_id == g.user.id
+        ), None)
+    return render_template('hiring_manager_compare.html', applications=applications)
+
+
+@main.route('/hiring-manager/tasks', methods=['POST'])
+@role_required('hiring_manager')
+def hiring_manager_create_task():
+    title = request.form.get('title', '').strip()
+    if not title or len(title) > 160:
+        abort(400, description='Enter a task title of up to 160 characters.')
+    priority = request.form.get('priority', 'Normal').strip()
+    if priority not in {'Low', 'Normal', 'High'}:
+        abort(400, description='Choose Low, Normal, or High priority.')
+    job_raw = request.form.get('job_id', '').strip()
+    application_raw = request.form.get('application_id', '').strip()
+    job = _hiring_manager_job_or_403(int(job_raw)) if job_raw.isdigit() else None
+    if job_raw and job is None:
+        abort(400, description='Choose a valid assigned job.')
+    application = None
+    if application_raw:
+        if not application_raw.isdigit():
+            abort(400, description='Choose a valid candidate application.')
+        application = _hiring_manager_application_or_403(int(application_raw))
+        if job and application.job_id != job.id:
+            abort(400, description='The selected candidate does not belong to this job.')
+        job = application.job
+    if job_raw and not job_raw.isdigit():
+        abort(400, description='Choose a valid assigned job.')
+    due_raw = request.form.get('due_at', '').strip()
+    try:
+        due_at = datetime.strptime(due_raw, '%Y-%m-%d') if due_raw else None
+    except ValueError:
+        abort(400, description='Choose a valid task due date.')
+    db.session.add(HiringManagerTask(
+        manager_id=g.user.id,
+        job_id=job.id if job else None,
+        application_id=application.id if application else None,
+        title=title,
+        priority=priority,
+        due_at=due_at,
+        is_demo=bool(g.user.is_demo),
+    ))
+    db.session.commit()
+    flash('Task added to your hiring workspace.', 'success')
+    return redirect(url_for('main.hiring_manager_dashboard', _anchor='tasks'))
+
+
+@main.route('/hiring-manager/tasks/<int:task_id>/complete', methods=['POST'])
+@role_required('hiring_manager')
+def hiring_manager_complete_task(task_id):
+    task = get_model_or_404(HiringManagerTask, task_id)
+    if task.manager_id != g.user.id:
+        abort(403)
+    if task.status != 'Completed':
+        task.status = 'Completed'
+        task.completed_at = datetime.utcnow()
+        db.session.commit()
+    return redirect(url_for('main.hiring_manager_dashboard', _anchor='tasks'))
+
+
+@main.route('/hiring-manager/notifications/read', methods=['POST'])
+@role_required('hiring_manager')
+def hiring_manager_mark_notifications_read():
+    DemoNotification.query.filter_by(user_id=g.user.id, is_read=False).update(
+        {'is_read': True}, synchronize_session=False
+    )
+    db.session.commit()
+    flash('Notifications marked as read.', 'success')
+    return redirect(url_for('main.hiring_manager_dashboard', _anchor='notifications'))
+
+
+@main.route('/hiring-manager/reports/applications.csv')
+@role_required('hiring_manager')
+def hiring_manager_applications_csv():
+    query = (Application.query.join(Job).join(Application.user)
+             .filter(Job.hiring_manager_id == g.user.id)
+             .options(joinedload(Application.user), joinedload(Application.job).joinedload(Job.recruiter))
+             .order_by(Application.timestamp.desc()))
+    job_raw = request.args.get('job_id', '').strip()
+    if job_raw:
+        if not job_raw.isdigit():
+            abort(400, description='Choose a valid assigned job.')
+        _hiring_manager_job_or_403(int(job_raw))
+        query = query.filter(Application.job_id == int(job_raw))
+    start_raw = request.args.get('date_from', '').strip()
+    end_raw = request.args.get('date_to', '').strip()
+    try:
+        date_from = date.fromisoformat(start_raw) if start_raw else None
+        date_to = date.fromisoformat(end_raw) if end_raw else None
+    except ValueError:
+        abort(400, description='Use valid dates for the report range.')
+    if date_from and date_to and date_from > date_to:
+        abort(400, description='The start date must be on or before the end date.')
+    if date_from:
+        query = query.filter(Application.timestamp >= datetime.combine(date_from, datetime.min.time()))
+    if date_to:
+        query = query.filter(Application.timestamp < datetime.combine(date_to + timedelta(days=1), datetime.min.time()))
+    output = StringIO()
+    writer = csv.writer(output)
+    writer.writerow(['Candidate', 'Job', 'Education', 'Experience years', 'Skills', 'ATS score (advisory)', 'Status', 'Recruiter', 'Applied at'])
+    def safe_csv_text(value):
+        value = str(value or '')
+        return "'" + value if value.lstrip().startswith(('=', '+', '-', '@')) else value
+
+    for application in query.all():
+        score = application.ai_score or 0
+        score_percent = score * 100 if score <= 1 else score
+        writer.writerow([
+            safe_csv_text(f'{application.user.first_name} {application.user.last_name}'),
+            safe_csv_text(application.job.title),
+            safe_csv_text(application.user.education),
+            application.user.experience_years if application.user.experience_years is not None else '',
+            safe_csv_text(application.user.skills),
+            round(score_percent, 1),
+            safe_csv_text(application.status),
+            safe_csv_text(f'{application.job.recruiter.first_name} {application.job.recruiter.last_name}'),
+            safe_csv_text(application.timestamp.isoformat() if application.timestamp else ''),
+        ])
+    response = current_app.response_class(output.getvalue(), mimetype='text/csv')
+    response.headers['Content-Disposition'] = 'attachment; filename="hiring-manager-applications.csv"'
+    return response
+
+
+@main.route('/recruiter/hiring-manager-messages')
+@role_required('recruiter')
+def recruiter_hiring_manager_messages():
+    messages = (HiringManagerMessage.query.join(Job)
+                .filter(Job.user_id == g.user.id)
+                .options(
+                    joinedload(HiringManagerMessage.job),
+                    joinedload(HiringManagerMessage.application).joinedload(Application.user),
+                    joinedload(HiringManagerMessage.sender),
+                )
+                .order_by(HiringManagerMessage.created_at.desc()).all())
+    return render_template('recruiter_hiring_manager_messages.html', messages=messages)
+
+
+@main.route('/recruiter/hiring-manager-messages/<int:message_id>/reply', methods=['POST'])
+@role_required('recruiter')
+def recruiter_reply_hiring_manager_message(message_id):
+    message = get_model_or_404(HiringManagerMessage, message_id)
+    if message.recipient_id != g.user.id or message.job.user_id != g.user.id:
+        abort(403)
+    if message.status != 'Pending':
+        abort(409, description='This recruiter request has already been answered.')
+    response_body = request.form.get('response_body', '').strip()
+    if not response_body or len(response_body) > 4000:
+        abort(400, description='Enter a response of up to 4,000 characters.')
+    message.response_body = response_body
+    message.response_author_id = g.user.id
+    message.responded_at = datetime.utcnow()
+    message.status = 'Responded'
+    db.session.add(DemoNotification(
+        user_id=message.sender_id,
+        title='Recruiter replied to your message',
+        message=f'{g.user.first_name} {g.user.last_name} replied about {message.job.title}.',
+        notification_type='manager_message_response',
+        is_demo=bool(message.sender.is_demo),
+    ))
+    db.session.commit()
+    flash('Reply sent to the hiring manager.', 'success')
+    return redirect(url_for('main.recruiter_hiring_manager_messages'))
+
+
+@main.route('/hiring-manager/interviews/<int:interview_id>/recommendation', methods=['POST'])
+@role_required('hiring_manager')
+def hiring_manager_interview_recommendation(interview_id):
+    interview = get_model_or_404(Interview, interview_id)
+    if interview.application.job.hiring_manager_id != g.user.id:
+        abort(403)
+    if interview.status != 'Completed':
+        abort(400, description='Only completed interviews can be reviewed.')
+    legacy_action = request.form.get('action', '').strip()
+    action_map = {
+        'recommend': 'request_recruiter_review',
+        'shortlist': 'recommend_shortlist',
+        'next_round': 'approve_next_round',
+        'reject': 'reject',
+    }
+    if legacy_action not in action_map:
+        abort(400, description='Choose a valid candidate recommendation.')
+    feedback = request.form.get('feedback', '').strip()[:2000]
+    saved = _record_hiring_manager_decision(
+        interview.application,
+        action_map[legacy_action],
+        feedback,
+        interview=interview,
+        legacy_action=legacy_action,
+    )
+    flash(
+        'This recommendation has already been recorded.' if not saved
+        else 'Hiring manager recommendation saved. Recruiters retain final offer authority.',
+        'info' if not saved else 'success',
+    )
+    return redirect(url_for('main.hiring_manager_dashboard', _anchor='decisions'))
+
+
+@main.route('/hiring-manager/applications/<int:application_id>/resume')
+@role_required('hiring_manager')
+def hiring_manager_application_resume(application_id):
+    application = get_model_or_404(Application, application_id)
+    if application.job.hiring_manager_id != g.user.id:
+        abort(403)
+    filename = application.submitted_resume or application.user.cv_file
+    resume = read_upload('cv', filename) if filename else None
+    if resume is None:
+        abort(404)
+    mimetype = mimetypes.guess_type(filename)[0] or 'application/octet-stream'
+    return uploaded_bytes_response(resume, filename, mimetype)
 
 @main.route('/recruiter/interviews')
 @main.route('/recruiter/ai-screening')

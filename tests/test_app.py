@@ -2,7 +2,7 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import BytesIO
 from unittest.mock import patch
 
@@ -17,10 +17,22 @@ os.environ['SESSION_TYPE'] = 'secure_cookie'
 os.environ['ENABLE_INTERVIEW_REMINDERS'] = 'false'
 
 from app import create_app, db
-from app.models import Application, Interview, InterviewQuestionSet, User, Job, SavedJob
+from app.models import (
+    Application,
+    HiringManagerDecision,
+    HiringManagerInterviewReview,
+    HiringManagerMessage,
+    HiringManagerTask,
+    Interview,
+    InterviewQuestionSet,
+    DemoNotification,
+    User,
+    Job,
+    SavedJob,
+)
 from app.storage import delete_upload, read_upload, save_upload
 from app.deployment_status import get_deployment_status
-from werkzeug.security import generate_password_hash
+from werkzeug.security import generate_password_hash, check_password_hash
 
 
 class ApplicationBaselineTests(unittest.TestCase):
@@ -44,6 +56,8 @@ class ApplicationBaselineTests(unittest.TestCase):
             os.remove(database_path)
 
     def setUp(self):
+        from app.routes import _LOGIN_ATTEMPTS
+        _LOGIN_ATTEMPTS.clear()
         with self.app.app_context():
             db.drop_all()
             db.create_all()
@@ -90,6 +104,104 @@ class ApplicationBaselineTests(unittest.TestCase):
                 ),
             ])
             db.session.commit()
+
+    def test_security_headers_are_added(self):
+        response = self.app.test_client().get('/healthz')
+        self.assertEqual(response.headers['X-Content-Type-Options'], 'nosniff')
+        self.assertEqual(response.headers['X-Frame-Options'], 'DENY')
+        self.assertIn('default-src', response.headers['Content-Security-Policy'])
+
+    def test_hiring_manager_can_review_only_assigned_candidate_interview(self):
+        with self.app.app_context():
+            recruiter = User.query.filter_by(email='recruiter@example.com').first()
+            manager = User.query.filter_by(email='manager@example.com').first()
+            candidate = User.query.filter_by(email='student@example.com').first()
+            assigned_job = Job(
+                title='Assigned Security Role',
+                location='Remote',
+                description='Review access-controlled application workflows.',
+                salary='500000',
+                user_id=recruiter.id,
+                hiring_manager_id=manager.id,
+            )
+            unassigned_job = Job(
+                title='Unassigned Security Role',
+                location='Remote',
+                description='Review separate application workflows.',
+                salary='500000',
+                user_id=recruiter.id,
+            )
+            db.session.add_all([assigned_job, unassigned_job])
+            db.session.flush()
+            assigned_application = Application(
+                user_id=candidate.id,
+                job_id=assigned_job.id,
+                submitted_resume='assigned-resume.txt',
+                message='',
+            )
+            unassigned_application = Application(
+                user_id=candidate.id,
+                job_id=unassigned_job.id,
+                submitted_resume='unassigned-resume.txt',
+                message='',
+            )
+            db.session.add_all([assigned_application, unassigned_application])
+            db.session.flush()
+            question_set = InterviewQuestionSet(
+                job_id=assigned_job.id,
+                questions=json.dumps(['Describe an assigned role-related project.']),
+                config='{}',
+            )
+            db.session.add(question_set)
+            db.session.flush()
+            interview = Interview(
+                application_id=assigned_application.id,
+                interviewer_id=recruiter.id,
+                scheduled_at=datetime.utcnow(),
+                status='Completed',
+                question_set_id=question_set.id,
+                interview_type='AI Interview',
+                completed_at=datetime.utcnow(),
+                responses=json.dumps({'0': 'DEMO answer for access-control verification.'}),
+                evaluation_report=json.dumps({
+                    'source': 'DEMO / SIMULATED',
+                    'summary': 'A demonstration summary.',
+                }),
+            )
+            db.session.add(interview)
+            db.session.commit()
+            interview_id = interview.id
+            assigned_application_id = assigned_application.id
+            unassigned_application_id = unassigned_application.id
+
+        client = self.app.test_client()
+        client.post('/sign', data={
+            'action': 'signin',
+            'email': 'manager@example.com',
+            'password': 'password123',
+        })
+        response = client.post(
+            f'/hiring-manager/interviews/{interview_id}/recommendation',
+            data={'action': 'shortlist', 'feedback': 'Strong technical and communication signals.'},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(
+            client.get(f'/hiring-manager/applications/{assigned_application_id}/resume').status_code,
+            404,
+        )
+        self.assertEqual(
+            client.get(f'/hiring-manager/applications/{unassigned_application_id}/resume').status_code,
+            403,
+        )
+        report_response = client.get(f'/recruiter/interviews/{interview_id}/report')
+        self.assertEqual(report_response.status_code, 200)
+        self.assertIn(b'DEMO answer for access-control verification.', report_response.data)
+        self.assertNotIn(b'Recruiter review and hiring action', report_response.data)
+        with self.app.app_context():
+            application = db.session.get(Application, assigned_application_id)
+            saved_interview = db.session.get(Interview, interview_id)
+            self.assertEqual(application.status, 'Shortlisted')
+            self.assertEqual(saved_interview.recommendation, 'shortlist')
 
     def test_health_endpoint(self):
         response = self.app.test_client().get('/healthz')
@@ -198,6 +310,52 @@ class ApplicationBaselineTests(unittest.TestCase):
         with self.app.app_context():
             delete_upload('cv', cv_filename)
             delete_upload('photos', photo_filename)
+
+    def test_login_lockout_rejects_repeated_failures(self):
+        client = self.app.test_client()
+        for _ in range(5):
+            response = client.post('/sign', data={
+                'action': 'signin',
+                'email': 'student@example.com',
+                'password': 'wrong-password',
+            })
+            self.assertEqual(response.status_code, 302)
+        response = client.post('/sign', data={
+            'action': 'signin',
+            'email': 'student@example.com',
+            'password': 'password123',
+        })
+        self.assertEqual(response.status_code, 302)
+        with client.session_transaction() as login_session:
+            self.assertNotIn('user_id', login_session)
+
+    def test_configured_demo_accounts_preserve_existing_password(self):
+        from app.account_seeding import seed_configured_accounts
+        original_hash = generate_password_hash('ExistingPassword!123')
+        with self.app.app_context():
+            db.session.add(User(
+                first_name='Existing',
+                last_name='Admin',
+                company_name='Existing',
+                email='admin@smartrecruit.com',
+                phone_number='9000000000',
+                birthday='1995-01-01',
+                password=original_hash,
+                role='admin',
+                is_active=True,
+                is_demo=True,
+            ))
+            db.session.commit()
+            self.app.config['DEMO_ACCOUNTS_ENABLED'] = True
+            seed_configured_accounts(self.app)
+            existing = User.query.filter_by(email='admin@smartrecruit.com').first()
+            self.assertTrue(check_password_hash(existing.password, 'ExistingPassword!123'))
+            recruiter = User.query.filter_by(email='recruiter@smartrecruit.com').first()
+            manager = User.query.filter_by(email='manager@smartrecruit.com').first()
+            students = [User.query.filter_by(email=f'student{i}@smartrecruit.com').first() for i in range(1, 4)]
+            self.assertIsNotNone(recruiter)
+            self.assertIsNotNone(manager)
+            self.assertTrue(all(students))
 
     def test_role_dashboards_render(self):
         for email, path in (
@@ -521,6 +679,35 @@ class ApplicationBaselineTests(unittest.TestCase):
             manager_client.get('/recruiter/applications').status_code,
             302,
         )
+
+    def test_recruiter_can_create_job_with_indian_location_and_metadata(self):
+        client = self.app.test_client()
+        client.post('/sign', data={
+            'action': 'signin',
+            'email': 'recruiter@example.com',
+            'password': 'password123',
+        })
+        response = client.post('/create_job', data={
+            'title': 'Pune Python Developer',
+            'location': 'Pune',
+            'experience': 'Mid level',
+            'description': 'Build and maintain Python APIs, database models, and automated test suites.',
+            'salary': '900000',
+            'job_type': 'Full-time',
+            'job_role': 'Engineering',
+            'required_skills': 'Python, Flask, SQLAlchemy',
+            'minimum_qualification': 'B.Tech or MCA',
+            'number_of_openings': '3',
+            'application_deadline': '2027-01-31',
+            'hiring_manager_id': '',
+        })
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            job = Job.query.filter_by(title='Pune Python Developer').one()
+            self.assertEqual(job.location, 'Pune')
+            self.assertEqual(job.required_skills, 'Python, Flask, SQLAlchemy')
+            self.assertEqual(job.number_of_openings, 3)
+            self.assertIsNotNone(job.application_deadline)
 
     def test_recruiter_can_assign_hiring_manager_when_organization_has_none(self):
         with self.app.app_context():
@@ -851,11 +1038,285 @@ class ApplicationBaselineTests(unittest.TestCase):
             student = User.query.filter_by(email='student@example.com').first()
             self.assertIsNone(SavedJob.query.filter_by(user_id=student.id, job_id=job_id).first())
 
+    def test_student_profile_persists_location_and_rejects_long_values(self):
+        client = self.app.test_client()
+        client.post('/sign', data={
+            'action': 'signin',
+            'email': 'student@example.com',
+            'password': 'password123',
+        })
+        saved = client.post('/student/profile', data={'location': 'Hyderabad, Telangana'})
+        self.assertEqual(saved.status_code, 302)
+        with self.app.app_context():
+            student = User.query.filter_by(email='student@example.com').one()
+            self.assertEqual(student.location, 'Hyderabad, Telangana')
+
+        rejected = client.post('/student/profile', data={'location': 'X' * 101})
+        self.assertEqual(rejected.status_code, 302)
+        with self.app.app_context():
+            student = User.query.filter_by(email='student@example.com').one()
+            self.assertEqual(student.location, 'Hyderabad, Telangana')
+
     def test_expired_reset_token_is_rejected(self):
         client = self.app.test_client()
         response = client.get('/reset-password/not-a-valid-token')
         self.assertEqual(response.status_code, 302)
         self.assertIn('/forgot-password', response.headers['Location'])
+
+    def test_manager_workspace_filters_compares_reviews_and_collaborates(self):
+        with self.app.app_context():
+            recruiter = User.query.filter_by(email='recruiter@example.com').one()
+            manager = User.query.filter_by(email='manager@example.com').one()
+            first_candidate = User.query.filter_by(email='student@example.com').one()
+            first_candidate.education = 'B.Tech Computer Science'
+            first_candidate.experience_years = 3
+            second_candidate = User(
+                first_name='Another',
+                last_name='Candidate',
+                company_name='Student',
+                email='another.student@example.com',
+                phone_number='1234567891',
+                birthday='2000-02-02',
+                password=generate_password_hash('password123'),
+                role='student',
+                skills='Python, Flask',
+                education='B.Tech Computer Science',
+                experience_years=2,
+            )
+            job = Job(
+                title='Manager workspace role',
+                location='Pune',
+                experience='2-5 years',
+                description='Build and maintain Python services and APIs for our platform.',
+                salary='600000',
+                minimum_qualification='B.Tech or equivalent',
+                required_skills='Python, Flask',
+                user_id=recruiter.id,
+                hiring_manager_id=manager.id,
+            )
+            db.session.add_all([second_candidate, job])
+            db.session.flush()
+            first_application = Application(
+                user_id=first_candidate.id,
+                job_id=job.id,
+                message='',
+                status='Under Review',
+                ai_score=0.82,
+                matching_skills='Python, Flask',
+                missing_skills='Docker',
+                resume_summary='Python developer with API experience.',
+            )
+            second_application = Application(
+                user_id=second_candidate.id,
+                job_id=job.id,
+                message='',
+                status='Applied',
+                ai_score=0.71,
+            )
+            db.session.add_all([first_application, second_application])
+            db.session.flush()
+            interview = Interview(
+                application_id=first_application.id,
+                interviewer_id=recruiter.id,
+                scheduled_at=datetime.utcnow(),
+                status='Completed',
+                interview_type='Video',
+            )
+            db.session.add(interview)
+            db.session.commit()
+            job_id = job.id
+            application_ids = [first_application.id, second_application.id]
+            interview_id = interview.id
+
+        manager_client = self.app.test_client()
+        manager_client.post('/sign', data={
+            'action': 'signin',
+            'email': 'manager@example.com',
+            'password': 'password123',
+        })
+        filtered = manager_client.get('/hiring-manager/dashboard?status=Under+Review&sort=score_desc')
+        self.assertEqual(filtered.status_code, 200)
+        self.assertIn(b'Manager workspace role', filtered.data)
+        self.assertIn(b'Test Student', filtered.data)
+        self.assertNotIn(b'Another Candidate', filtered.data)
+
+        pipeline = manager_client.get(f'/hiring-manager/jobs/{job_id}')
+        self.assertEqual(pipeline.status_code, 200)
+        candidate_review = manager_client.get(
+            f'/hiring-manager/applications/{application_ids[0]}'
+        )
+        self.assertEqual(candidate_review.status_code, 200)
+        self.assertIn(b'Resume screening review', candidate_review.data)
+        self.assertIn(b'fall within the listed', candidate_review.data)
+        self.assertIn(b'contains a listed qualification', candidate_review.data)
+        comparison = manager_client.get(
+            '/hiring-manager/compare?application_ids='
+            f'{application_ids[0]}&application_ids={application_ids[1]}'
+        )
+        self.assertEqual(comparison.status_code, 200)
+        self.assertIn(b'Another Candidate', comparison.data)
+
+        future = datetime.utcnow() + timedelta(days=2)
+        scheduled = manager_client.post(
+            f'/hiring-manager/applications/{application_ids[0]}/interviews',
+            data={
+                'interview_type': 'Live Interview',
+                'interview_round': 'Technical',
+                'date': future.strftime('%Y-%m-%d'),
+                'time': '10:00',
+                'duration_minutes': '45',
+                'questions': 'Describe a production service you designed.',
+                'notes': 'DEMO scheduling verification.',
+            },
+        )
+        self.assertEqual(scheduled.status_code, 302)
+        with self.app.app_context():
+            saved_interview = Interview.query.filter_by(
+                application_id=application_ids[0],
+                interview_type='Live Interview',
+            ).one()
+            self.assertEqual(saved_interview.interview_round, 'Technical')
+
+        task_response = manager_client.post('/hiring-manager/tasks', data={
+            'title': 'Review technical exercise',
+            'job_id': str(job_id),
+            'application_id': str(application_ids[0]),
+            'priority': 'High',
+        })
+        self.assertEqual(task_response.status_code, 302)
+        with self.app.app_context():
+            task = HiringManagerTask.query.one()
+            task_id = task.id
+        complete_response = manager_client.post(
+            f'/hiring-manager/tasks/{task_id}/complete',
+            data={'completed': 'true'},
+        )
+        self.assertEqual(complete_response.status_code, 302)
+
+        message_response = manager_client.post(
+            f'/hiring-manager/applications/{application_ids[0]}/messages',
+            data={'message_type': 'request_information', 'body': 'Please confirm notice period.'},
+        )
+        self.assertEqual(message_response.status_code, 302)
+        recruiter_client = self.app.test_client()
+        recruiter_client.post('/sign', data={
+            'action': 'signin',
+            'email': 'recruiter@example.com',
+            'password': 'password123',
+        })
+        with self.app.app_context():
+            message_id = HiringManagerMessage.query.one().id
+        reply_response = recruiter_client.post(
+            f'/recruiter/hiring-manager-messages/{message_id}/reply',
+            data={'response_body': 'Candidate can start after 30 days.'},
+        )
+        self.assertEqual(reply_response.status_code, 302)
+
+        review_response = manager_client.post(
+            f'/hiring-manager/interviews/{interview_id}/feedback',
+            data={
+                'technical_knowledge': '4',
+                'problem_solving': '4',
+                'communication': '5',
+                'role_suitability': '4',
+                'recommendation': 'Next Round',
+                'comments': 'Strong fundamentals and clear communication.',
+            },
+        )
+        self.assertEqual(review_response.status_code, 302)
+        export_response = manager_client.get('/hiring-manager/reports/applications.csv')
+        self.assertEqual(export_response.status_code, 200)
+        self.assertIn('text/csv', export_response.content_type)
+        with self.app.app_context():
+            self.assertEqual(HiringManagerTask.query.one().status, 'Completed')
+            self.assertEqual(HiringManagerMessage.query.one().status, 'Responded')
+            self.assertEqual(HiringManagerInterviewReview.query.one().role_suitability, 4)
+            self.assertEqual(Interview.query.filter_by(application_id=application_ids[0]).count(), 2)
+
+    def test_manager_decision_requires_reason_and_persists_once(self):
+        with self.app.app_context():
+            recruiter = User.query.filter_by(email='recruiter@example.com').one()
+            manager = User.query.filter_by(email='manager@example.com').one()
+            candidate = User.query.filter_by(email='student@example.com').one()
+            job = Job(
+                title='Decision workflow role',
+                location='Pune',
+                description='Build and maintain Python services and APIs for our platform.',
+                salary='600000',
+                user_id=recruiter.id,
+                hiring_manager_id=manager.id,
+            )
+            db.session.add(job)
+            db.session.flush()
+            application = Application(
+                user_id=candidate.id,
+                job_id=job.id,
+                message='',
+                status='Under Review',
+            )
+            db.session.add(application)
+            private_job = Job(
+                title='Unassigned manager role',
+                location='Mumbai',
+                description='Build and maintain Python services and APIs for our platform.',
+                salary='600000',
+                user_id=recruiter.id,
+            )
+            db.session.add(private_job)
+            db.session.flush()
+            private_application = Application(
+                user_id=candidate.id,
+                job_id=private_job.id,
+                message='',
+                status='Under Review',
+            )
+            db.session.add(private_application)
+            db.session.commit()
+            application_id = application.id
+            private_application_id = private_application.id
+            private_job_id = private_job.id
+
+        client = self.app.test_client()
+        client.post('/sign', data={
+            'action': 'signin',
+            'email': 'manager@example.com',
+            'password': 'password123',
+        })
+        self.assertEqual(client.get(f'/hiring-manager/jobs/{private_job_id}').status_code, 403)
+        self.assertEqual(
+            client.get(f'/hiring-manager/applications/{private_application_id}').status_code,
+            403,
+        )
+        self.assertEqual(
+            client.post(
+                f'/hiring-manager/applications/{private_application_id}/decision',
+                data={'action': 'hold'},
+            ).status_code,
+            403,
+        )
+        rejected_without_reason = client.post(
+            f'/hiring-manager/applications/{application_id}/decision',
+            data={'action': 'reject'},
+        )
+        self.assertEqual(rejected_without_reason.status_code, 400)
+        saved = client.post(
+            f'/hiring-manager/applications/{application_id}/decision',
+            data={'action': 'reject', 'reason': 'Required role skills were not demonstrated.'},
+        )
+        self.assertEqual(saved.status_code, 302)
+        with self.app.app_context():
+            application = db.session.get(Application, application_id)
+            self.assertEqual(application.status, 'Rejected')
+            self.assertEqual(HiringManagerDecision.query.count(), 1)
+            self.assertEqual(DemoNotification.query.filter_by(user_id=application.user_id).count(), 1)
+            self.assertEqual(DemoNotification.query.filter_by(user_id=application.job.user_id).count(), 1)
+        duplicate = client.post(
+            f'/hiring-manager/applications/{application_id}/decision',
+            data={'action': 'reject', 'reason': 'Required role skills were not demonstrated.'},
+        )
+        self.assertEqual(duplicate.status_code, 302)
+        with self.app.app_context():
+            self.assertEqual(HiringManagerDecision.query.count(), 1)
 
 
 if __name__ == '__main__':

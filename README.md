@@ -138,6 +138,8 @@ Production deployments should always set a strong `SECRET_KEY`.
 
 ### Account and candidate features
 
+- Deployment account and demo login details: `DEPLOYMENT_CREDENTIALS.md`
+
 - Public registration supports Student, Recruiter, and Hiring Manager roles.
 - Administrator accounts must be provisioned by an existing administrator.
 - Password reset requests send one-hour secure links when SMTP is configured.
@@ -170,6 +172,19 @@ The Playwright suite starts an isolated Flask server with a disposable SQLite
 database, seeded test accounts, and temporary upload folders. It does not use
 the configured `.env` database or the local application database.
 
+### Security and performance behavior
+
+- Session-authenticated state-changing requests require a CSRF token. Browser
+  pages include the token in forms and same-origin JavaScript requests.
+- Responses include common security headers, including CSP,
+  `X-Content-Type-Options`, `X-Frame-Options`, referrer policy, and production
+  HSTS.
+- Candidate jobs and application lists use bounded pagination. Frequently used
+  role, status, ownership, timestamp, and interview columns have database indexes.
+- Hiring managers can view resumes and completed reports only for jobs assigned
+  to their account. Their recommendations are recorded separately; final hiring
+  decisions remain authorized recruiter actions.
+
 6. **Access MongoDB**:
    - Ensure MongoDB is running, and it's properly configured in the `.env` file.
 
@@ -192,8 +207,14 @@ access still works in-app and the recruiter receives a notice that email deliver
 is unavailable.
 
 Hiring Manager accounts can be created from sign-up or by an administrator. A
-recruiter assigns a manager to a job from its create/edit form; that manager then
-sees only the assigned job's interview list and reports.
+recruiter assigns a manager to a job from its create/edit form. The manager
+workspace at `/hiring-manager/dashboard` provides assigned-job pipelines,
+searchable and paginated candidate reviews, screening context, same-job
+comparisons, interview scheduling and evaluations, decision history, recruiter
+messages, tasks, notifications, analytics, and CSV export. Manager routes enforce
+job assignment on the server; match scores are advisory and manager actions do
+not grant final-offer authority. Candidate profiles store location, skills,
+education, and experience for role-related review.
 
 ### Student feedback and support
 
@@ -219,6 +240,35 @@ Optional AI sentiment is disabled by default. To offer it, configure the existin
 must separately opt in on each submission. Only the feedback category, subject,
 and text are sent to the configured Hugging Face endpoint; sentiment labels are
 stored as assistive metadata and staff should review the original feedback.
+
+---
+
+## Development demo data
+
+Set `DEMO_MODE=true` and `APP_ENV=development`, then seed the development database:
+
+```powershell
+$env:DEMO_MODE="true"
+$env:APP_ENV="development"
+python scripts\seed_demo_data.py
+```
+
+The seeder is idempotent and creates 42 explicitly marked demo accounts
+(3 accounts per role plus 30 additional candidate accounts), 10 jobs,
+55 applications, 15 interviews, 15 feedback tickets, notifications, and
+activity records. It refuses to run when `APP_ENV=production`.
+
+Common demo password: `Demo@12345`
+
+Reset only explicitly marked demo records after confirmation:
+
+```powershell
+$env:DEMO_MODE="true"
+python scripts\seed_demo_data.py --reset
+```
+
+The reset command does not delete real users or other records that are not
+marked as demo data.
 
 ---
 

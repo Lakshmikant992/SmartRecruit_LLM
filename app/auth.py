@@ -20,6 +20,9 @@ def sign():
             password = request.form['password']
             confirm_password = request.form['confirm_password']
 
+            if len(password) < 12:
+                flash('Password must be at least 12 characters.', 'danger')
+                return redirect(url_for('auth.sign'))
             if password != confirm_password:
                 flash('Passwords do not match.', 'danger')
                 return redirect(url_for('auth.sign'))

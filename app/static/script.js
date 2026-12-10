@@ -4,6 +4,30 @@ const body = document.querySelector("body"),
       sidebarToggle = body.querySelector(".sidebar-toggle"),
       navScrim = body.querySelector(".nav-scrim");
 
+const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content;
+if (csrfToken) {
+    document.querySelectorAll('form').forEach(form => {
+        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes((form.method || 'GET').toUpperCase()) &&
+            !form.querySelector('input[name="csrf_token"]')) {
+            const input = document.createElement('input');
+            input.type = 'hidden';
+            input.name = 'csrf_token';
+            input.value = csrfToken;
+            form.appendChild(input);
+        }
+    });
+
+    const originalFetch = window.fetch;
+    window.fetch = function(input, init = {}) {
+        const method = ((init.method || 'GET')).toUpperCase();
+        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+            init.headers = new Headers(init.headers || {});
+            init.headers.set('X-CSRF-Token', csrfToken);
+        }
+        return originalFetch(input, init);
+    };
+}
+
 let getMode = localStorage.getItem("mode");
 if(getMode && getMode ==="dark"){
     body.classList.toggle("dark");

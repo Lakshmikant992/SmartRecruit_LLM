@@ -122,15 +122,21 @@ def ensure_db_schema():
 
     if 'user' in tables:
         user_columns = {col['name'] for col in inspector.get_columns('user')}
+        if 'is_demo' not in user_columns:
+            _add_missing_column('user', 'is_demo', 'is_demo BOOLEAN NOT NULL DEFAULT 0')
         if 'role' not in user_columns:
             _add_missing_column('user', 'role', "role VARCHAR(20)")
             db.session.execute(text("UPDATE user SET role = 'recruiter' WHERE role IS NULL"))
         if 'bio' not in user_columns:
             _add_missing_column('user', 'bio', 'bio TEXT')
+        if 'location' not in user_columns:
+            _add_missing_column('user', 'location', 'location VARCHAR(100)')
         if 'skills' not in user_columns:
             _add_missing_column('user', 'skills', 'skills TEXT')
         if 'education' not in user_columns:
             _add_missing_column('user', 'education', 'education TEXT')
+        if 'experience_years' not in user_columns:
+            _add_missing_column('user', 'experience_years', 'experience_years FLOAT')
         if 'created_at' not in user_columns:
             _add_missing_column('user', 'created_at', 'created_at DATETIME')
             db.session.execute(text("UPDATE user SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL"))
@@ -140,6 +146,15 @@ def ensure_db_schema():
 
     if 'job' in tables:
         job_columns = {col['name'] for col in inspector.get_columns('job')}
+        for column_name, column_sql in {
+            'minimum_qualification': 'minimum_qualification VARCHAR(160)',
+            'required_skills': 'required_skills TEXT',
+            'number_of_openings': 'number_of_openings INTEGER NOT NULL DEFAULT 1',
+            'application_deadline': 'application_deadline DATETIME',
+            'is_demo': 'is_demo BOOLEAN NOT NULL DEFAULT 0',
+        }.items():
+            if column_name not in job_columns:
+                _add_missing_column('job', column_name, column_sql)
         if 'job_type' not in job_columns:
             _add_missing_column('job', 'job_type', "job_type VARCHAR(50)")
             db.session.execute(text("UPDATE job SET job_type = 'Full-time' WHERE job_type IS NULL"))
@@ -154,6 +169,16 @@ def ensure_db_schema():
 
     if 'application' in tables:
         app_columns = {col['name'] for col in inspector.get_columns('application')}
+        for column_name, column_sql in {
+            'is_demo': 'is_demo BOOLEAN NOT NULL DEFAULT 0',
+            'screening_status': 'screening_status VARCHAR(30)',
+            'screening_date': 'screening_date DATETIME',
+            'matching_skills': 'matching_skills TEXT',
+            'missing_skills': 'missing_skills TEXT',
+            'resume_summary': 'resume_summary TEXT',
+        }.items():
+            if column_name not in app_columns:
+                _add_missing_column('application', column_name, column_sql)
         if 'resume_id' not in app_columns:
             _add_missing_column('application', 'resume_id', 'resume_id INTEGER')
         if 'message' not in app_columns:
@@ -200,23 +225,66 @@ def ensure_db_schema():
             'recruiter_feedback': 'recruiter_feedback TEXT',
             'follow_up_count': 'follow_up_count INTEGER DEFAULT 0',
             'reminder_sent_at': 'reminder_sent_at DATETIME',
+            'is_demo': 'is_demo BOOLEAN NOT NULL DEFAULT 0',
         }.items():
             if column_name not in interview_columns:
                 _add_missing_column('interview', column_name, column_sql)
+
+    if 'interview_feedback' in tables:
+        interview_feedback_columns = {
+            col['name'] for col in inspector.get_columns('interview_feedback')
+        }
+        if 'is_demo' not in interview_feedback_columns:
+            _add_missing_column(
+                'interview_feedback',
+                'is_demo',
+                'is_demo BOOLEAN NOT NULL DEFAULT 0',
+            )
 
     if 'interview_question_sets' in tables:
         question_set_columns = {col['name'] for col in inspector.get_columns('interview_question_sets')}
         if 'config' not in question_set_columns:
             _add_missing_column('interview_question_sets', 'config', "config TEXT DEFAULT '{}'")
+        if 'is_demo' not in question_set_columns:
+            _add_missing_column(
+                'interview_question_sets',
+                'is_demo',
+                'is_demo BOOLEAN NOT NULL DEFAULT 0',
+            )
 
     if 'feedback_tickets' in tables:
         feedback_columns = {col['name'] for col in inspector.get_columns('feedback_tickets')}
         for column_name, column_sql in {
             'sentiment_opt_in': 'sentiment_opt_in BOOLEAN NOT NULL DEFAULT 0',
             'sentiment_label': 'sentiment_label VARCHAR(12)',
+            'is_demo': 'is_demo BOOLEAN NOT NULL DEFAULT 0',
         }.items():
             if column_name not in feedback_columns:
                 _add_missing_column('feedback_tickets', column_name, column_sql)
+
+    for index_sql in (
+        'CREATE INDEX IF NOT EXISTS ix_user_role ON user (role)',
+        'CREATE INDEX IF NOT EXISTS ix_user_created_at ON user (created_at)',
+        'CREATE INDEX IF NOT EXISTS ix_user_is_active ON user (is_active)',
+        'CREATE INDEX IF NOT EXISTS ix_user_experience_years ON user (experience_years)',
+        'CREATE INDEX IF NOT EXISTS ix_job_date_posted ON job (date_posted)',
+        'CREATE INDEX IF NOT EXISTS ix_job_user_id ON job (user_id)',
+        'CREATE INDEX IF NOT EXISTS ix_job_hiring_manager_id ON job (hiring_manager_id)',
+        'CREATE INDEX IF NOT EXISTS ix_job_is_open ON job (is_open)',
+        'CREATE INDEX IF NOT EXISTS ix_application_user_id ON application (user_id)',
+        'CREATE INDEX IF NOT EXISTS ix_application_job_id ON application (job_id)',
+        'CREATE INDEX IF NOT EXISTS ix_application_ai_score ON application (ai_score)',
+        'CREATE INDEX IF NOT EXISTS ix_application_timestamp ON application (timestamp)',
+        'CREATE INDEX IF NOT EXISTS ix_application_status ON application (status)',
+        'CREATE INDEX IF NOT EXISTS ix_application_job_status_timestamp ON application (job_id, status, timestamp)',
+        'CREATE INDEX IF NOT EXISTS ix_interview_application_id ON interview (application_id)',
+        'CREATE INDEX IF NOT EXISTS ix_interview_interviewer_id ON interview (interviewer_id)',
+        'CREATE INDEX IF NOT EXISTS ix_interview_scheduled_at ON interview (scheduled_at)',
+        'CREATE INDEX IF NOT EXISTS ix_interview_status ON interview (status)',
+    ):
+        table_name = index_sql.split(' ON ', 1)[1].split(' ', 1)[0]
+        if table_name in tables:
+            db.session.execute(text(index_sql))
 
     db.session.commit()
 
@@ -277,6 +345,8 @@ def create_app():
         from . import models
         db.create_all()
         ensure_db_schema()
+        from .account_seeding import seed_configured_accounts
+        seed_configured_accounts(app)
         if app.config['STORAGE_BACKEND'] == 'local':
             from .utils import create_upload_folders
 

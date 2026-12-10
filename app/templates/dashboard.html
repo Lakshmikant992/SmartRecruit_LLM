@@ -156,6 +156,7 @@
       <h1>Welcome back, {{ user.first_name }}</h1>
       <p>Keep your hiring pipeline moving with a clear view of jobs, candidates, and interviews.</p>
       <div class="recruiter-actions">
+        <a href="{{ url_for('main.create_job') }}"><i class="uil uil-plus" data-lucide="plus"></i> Add new job</a>
         <a href="{{ url_for('main.my_jobs') }}"><i class="uil uil-plus" data-lucide="plus"></i> Manage job postings</a>
         <a class="recruiter-action-secondary" href="{{ url_for('main.recruiter_applications') }}"><i class="uil uil-users-alt" data-lucide="users-round"></i> Review candidates</a>
       </div>

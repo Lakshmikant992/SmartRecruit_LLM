@@ -13,6 +13,28 @@ services:
         value: production
       - key: SECRET_KEY
         generateValue: true
+      - key: DEMO_ACCOUNTS_ENABLED
+        value: "true"
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: DEMO_ADMIN_PASSWORD
+        sync: false
+      - key: DEMO_RECRUITER_PASSWORD
+        sync: false
+      - key: DEMO_MANAGER_PASSWORD
+        sync: false
+      - key: DEMO_CANDIDATE_1_PASSWORD
+        sync: false
+      - key: DEMO_CANDIDATE_2_PASSWORD
+        sync: false
+      - key: DEMO_CANDIDATE_3_PASSWORD
+        sync: false
+      - key: LOGIN_MAX_ATTEMPTS
+        value: "5"
+      - key: LOGIN_LOCKOUT_SECONDS
+        value: "900"
       - key: DATABASE_URL
         sync: false
       - key: MONGO_URI

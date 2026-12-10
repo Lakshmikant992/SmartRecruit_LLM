@@ -25,6 +25,13 @@ if postgresql_configured:
 
 class Config:
     APP_ENV = os.environ.get('APP_ENV', 'development').lower()
+    DEMO_MODE = (
+        APP_ENV != 'production'
+        and os.environ.get('DEMO_MODE', 'false').lower() == 'true'
+    )
+    DEMO_ACCOUNTS_ENABLED = os.environ.get('DEMO_ACCOUNTS_ENABLED', 'false').lower() == 'true'
+    LOGIN_MAX_ATTEMPTS = int(os.environ.get('LOGIN_MAX_ATTEMPTS', '5'))
+    LOGIN_LOCKOUT_SECONDS = int(os.environ.get('LOGIN_LOCKOUT_SECONDS', '900'))
     SECRET_KEY = os.environ.get('SECRET_KEY', 'local-development-only-change-me')
     SQLALCHEMY_DATABASE_URI = database_url
     SQLALCHEMY_ENGINE_OPTIONS = engine_options

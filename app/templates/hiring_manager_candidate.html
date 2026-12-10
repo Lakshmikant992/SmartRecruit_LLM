@@ -1,0 +1,108 @@
+{% extends 'base.html' %}
+{% block title %}Candidate Review · {{ application.job.title }}{% endblock %}
+{% block extra_head %}<link rel="stylesheet" href="{{ url_for('static', filename='hiring_manager.css') }}">{% endblock %}
+{% block topbar_title %}Candidate Review{% endblock %}
+{% block breadcrumb %}Candidate pipeline{% endblock %}
+{% block content %}
+<main class="hm-workspace">
+  {% with flashes = get_flashed_messages(with_categories=true) %}{% if flashes %}<div class="hm-flashes" aria-live="polite">{% for category, message in flashes %}<div class="hm-toast hm-toast-{{ category }}" role="status">{{ message }}</div>{% endfor %}</div>{% endif %}{% endwith %}
+  <div class="hm-header">
+    <div><h1>{{ application.user.first_name }} {{ application.user.last_name }}</h1><p>{{ application.job.title }} · {{ application.job.location }} · Application {{ application.id }}</p></div>
+    <div class="hm-header-actions"><a class="hm-button" href="{{ url_for('main.hiring_manager_job_pipeline', job_id=application.job_id) }}">Job pipeline</a><a class="hm-button" href="{{ url_for('main.hiring_manager_dashboard', _anchor='candidates') }}">All candidates</a></div>
+  </div>
+  <section class="hm-section">
+    <div class="hm-section-heading"><div><h2>Candidate profile</h2><p>Role-related profile information for this assigned application.</p></div><span class="hm-status hm-status-{{ application.status|lower|replace(' ', '-') }}">{{ application.status }}</span></div>
+    <div class="hm-detail-grid">
+      <div class="hm-detail-item"><strong>Education</strong>{{ application.user.education or 'Not provided' }}</div>
+      <div class="hm-detail-item"><strong>Experience</strong>{% if application.user.experience_years is not none %}{{ '%g'|format(application.user.experience_years) }} years{% else %}Not provided{% endif %}</div>
+      <div class="hm-detail-item"><strong>Location</strong>{{ application.user.location or 'Not provided' }}</div>
+      <div class="hm-detail-item"><strong>Technical skills</strong>{{ application.user.skills or 'Not provided' }}</div>
+      <div class="hm-detail-item"><strong>Recruiter</strong>{{ application.job.recruiter.first_name }} {{ application.job.recruiter.last_name }} · {{ application.job.recruiter.email }}</div>
+      <div class="hm-detail-item"><strong>Resume</strong>{% if application.submitted_resume or application.user.cv_file %}<a class="hm-link" href="{{ url_for('main.hiring_manager_application_resume', application_id=application.id) }}">Open candidate resume</a><br><span class="hm-muted">{{ application.submitted_resume or application.user.cv_file }}</span>{% else %}No resume is attached to this application.{% endif %}</div>
+      <div class="hm-detail-item"><strong>Applied</strong>{{ application.timestamp.strftime('%b %d, %Y %H:%M') if application.timestamp else 'Not recorded' }}{% if application.user.is_demo %} · Demo profile{% endif %}</div>
+    </div>
+    {% if application.user.bio %}<p style="margin-top:14px;line-height:1.6">{{ application.user.bio }}</p>{% endif %}
+  </section>
+
+  <section class="hm-section">
+    <div class="hm-section-heading"><div><h2>Resume screening review</h2><p>Compare the stored candidate profile with the role requirements. Verify details from the resume and interview.</p></div><span class="hm-status">{{ application.screening_status or 'Screening status unavailable' }}</span></div>
+    <div class="hm-disclaimer">ATS match scores are advisory only, are not a hiring decision, and should not be used as a substitute for structured role-related evaluation.{% if application.is_demo %} This record is DEMO / SIMULATED and was not produced by a live AI model.{% endif %}</div>
+    <div class="hm-analytics-grid" style="margin-top:14px">
+      <div class="hm-stat-card"><strong>{{ score_percent }}%</strong><span>Stored ATS match score · advisory</span></div>
+      <div class="hm-stat-card"><strong>{{ application.screening_date.strftime('%b %d, %Y') if application.screening_date else '—' }}</strong><span>Screening date</span></div>
+      <div class="hm-stat-card"><strong>Experience match</strong><span>{{ experience_match }}</span></div>
+      <div class="hm-stat-card"><strong>Education match</strong><span>{{ education_match }} Required: {{ application.job.minimum_qualification or 'not specified' }}</span></div>
+    </div>
+    <div class="hm-detail-grid" style="margin-top:14px">
+      <div class="hm-detail-item"><strong>Resume summary</strong>{{ application.resume_summary or 'No stored resume summary is available.' }}</div>
+      <div class="hm-detail-item"><strong>Screening explanation</strong>{% if application.matching_skills or application.missing_skills %}Stored skill comparison: {{ matching_skills|length }} required skill(s) matched and {{ missing_skills|length }} missing. This is a transparent profile-to-requirement comparison, not a model verdict.{% else %}No structured screening explanation is available. Review the candidate resume directly; no AI inference is made here.{% endif %}</div>
+      <div class="hm-detail-item"><strong>Candidate skills</strong>{% for skill in skill_values %}<span class="hm-chip">{{ skill }}</span> {% else %}Not provided{% endfor %}</div>
+      <div class="hm-detail-item"><strong>Job-required skills</strong>{% for skill in (application.job.required_skills or '').split(',') %}{% if skill.strip() %}<span class="hm-chip">{{ skill.strip() }}</span> {% endif %}{% else %}Not specified{% endfor %}</div>
+      <div class="hm-detail-item"><strong>Matching skills</strong>{% for skill in matching_skills %}<span class="hm-chip">{{ skill }}</span> {% else %}No exact skill matches recorded{% endfor %}</div>
+      <div class="hm-detail-item"><strong>Missing skills</strong>{% for skill in missing_skills %}<span class="hm-chip">{{ skill }}</span> {% else %}No missing skills recorded{% endfor %}</div>
+    </div>
+  </section>
+
+  <section class="hm-section" id="interviews">
+    <div class="hm-section-heading"><div><h2>Interview management</h2><p>Schedule a live interview or review completed session feedback.</p></div></div>
+    <form class="hm-message-form" method="post" action="{{ url_for('main.hiring_manager_schedule_interview', application_id=application.id) }}" data-confirm="Schedule this interview and notify the candidate and recruiter?">
+      <div class="hm-detail-grid">
+        <label class="hm-field">Interview type<select name="interview_type"><option value="Live Interview">Live interview</option></select></label>
+        <label class="hm-field">Interview round<select name="interview_round"><option>Screening</option><option>Technical</option><option>Behavioral</option><option>Final</option></select></label>
+        <label class="hm-field">Date<input type="date" name="date" required></label>
+        <label class="hm-field">Time (UTC)<input type="time" name="time" required></label>
+        <label class="hm-field">Duration<select name="duration_minutes"><option value="30">30 minutes</option><option value="45">45 minutes</option><option value="60">60 minutes</option></select></label>
+        <label class="hm-field">Interviewer<input name="interviewer_names" maxlength="500" value="{{ user.first_name }} {{ user.last_name }}"></label>
+        <label class="hm-field">Meeting link<input type="url" name="meeting_link" maxlength="500" placeholder="https://..."></label>
+        <label class="hm-field">Interview questions<textarea name="questions" maxlength="5000" placeholder="One question per line"></textarea></label>
+      </div>
+      <label class="hm-field">Candidate instructions / notes<textarea name="notes" maxlength="4000" placeholder="Optional logistics and interview guidance"></textarea></label>
+      <button class="hm-button-primary" type="submit">Schedule interview</button>
+    </form>
+    {% if application.interviews %}<h3 style="margin-top:18px">Interview history</h3>{% for interview in application.interviews|sort(attribute='scheduled_at', reverse=true) %}<article class="hm-interview-card"><div class="hm-inline-actions"><strong>{{ interview.interview_type }} · {{ interview.interview_round }}</strong><span class="hm-status">{{ interview.status }}</span></div><p>{{ interview.scheduled_at.strftime('%b %d, %Y at %H:%M') }} · {{ interview.duration_minutes }} minutes</p>{% if interview.questions %}<details><summary class="hm-link">Questions and interview notes</summary><p>{{ interview.questions }}</p>{% if interview.notes %}<p>{{ interview.notes }}</p>{% endif %}</details>{% endif %}{% if interview.question_set_id and interview.status == 'Completed' and interview.interview_type in ['AI Interview','AI'] %}<a class="hm-link" href="{{ url_for('main.recruiter_interview_report', interview_id=interview.id) }}">View interview report</a>{% endif %}</article>{% endfor %}{% endif %}
+    {% if reviews %}<h3 style="margin-top:18px">Hiring manager evaluations</h3>{% for review in reviews %}<article class="hm-message-card"><strong>{{ review.recommendation }}</strong><p>Technical {{ review.technical_knowledge }}/5 · Problem-solving {{ review.problem_solving }}/5 · Communication {{ review.communication }}/5 · Role suitability {{ review.role_suitability }}/5</p><p>{{ review.comments }}</p><small class="hm-muted">{{ review.created_at.strftime('%b %d, %Y %H:%M') }} · {{ review.manager.first_name }} {{ review.manager.last_name }}</small></article>{% endfor %}{% endif %}
+  </section>
+
+  <section class="hm-section" id="recommendation">
+    <div class="hm-section-heading"><div><h2>Hiring recommendation</h2><p>Actions update only this assigned application and create an auditable decision record.</p></div></div>
+    <div class="hm-disclaimer">Rejecting requires a documented, job-related reason. Recruiters retain authority for final offers.</div>
+    {% if application.status not in ['Rejected','Withdrawn','Offered'] %}
+    <form class="hm-decision-form" method="post" action="{{ url_for('main.hiring_manager_application_decision', application_id=application.id) }}" data-decision-form data-confirm="Save this recommendation and notify the recruiter?">
+      <div class="hm-detail-grid">
+        <label class="hm-field">Recommendation<select name="action" data-decision-action required><option value="recommend_shortlist">Recommend for shortlisting</option><option value="approve_next_round">Approve for next round</option><option value="request_interview">Request another interview</option><option value="request_recruiter_review">Request recruiter review</option><option value="hold">Put on hold</option><option value="recommend_final_selection">Recommend final selection</option><option value="reject">Reject</option></select></label>
+        <label class="hm-field">Reason / recruiter context<textarea name="reason" maxlength="2000" data-decision-reason placeholder="Required when rejecting; optional context otherwise."></textarea></label>
+      </div>
+      <button class="hm-button-primary" type="submit">Save recommendation</button>
+    </form>
+    {% else %}<div class="hm-empty">This application is in a closed state and cannot receive further manager actions.</div>{% endif %}
+    <h3 style="margin-top:18px">Decision history</h3>
+    {% if decisions %}{% for decision in decisions %}<article class="hm-message-card"><strong>{{ decision.action|replace('_',' ')|title }} · {{ decision.previous_status }} → {{ decision.new_status }}</strong><p>{{ decision.reason or 'No additional notes.' }}</p><small class="hm-muted">{{ decision.created_at.strftime('%b %d, %Y %H:%M') }} · {{ decision.manager.first_name }} {{ decision.manager.last_name }}</small></article>{% endfor %}{% else %}<div class="hm-empty">No manager recommendations have been recorded.</div>{% endif %}
+  </section>
+
+  <section class="hm-section" id="collaboration">
+    <div class="hm-section-heading"><div><h2>Collaborate with {{ application.job.recruiter.first_name }}</h2><p>Comments and information requests are stored with authorship and timestamps.</p></div></div>
+    <form class="hm-message-form" method="post" action="{{ url_for('main.hiring_manager_application_message', application_id=application.id) }}">
+      <div class="hm-detail-grid">
+        <label class="hm-field">Message type<select name="message_type"><option value="comment">Candidate review comment</option><option value="request_information">Request additional information</option><option value="interview_feedback">Share interview feedback</option><option value="suitability">Discuss role suitability</option></select></label>
+        <label class="hm-field">Message<textarea name="body" maxlength="4000" required placeholder="Share role-related feedback or request information from the recruiter."></textarea></label>
+      </div>
+      <button class="hm-button-primary" type="submit">Send to recruiter</button>
+    </form>
+    {% if messages %}<h3 style="margin-top:17px">Conversation</h3>{% for message in messages %}<article class="hm-message-card"><strong>{{ message.sender.first_name }} · {{ message.message_type|replace('_',' ')|title }}</strong><p>{{ message.body }}</p><small class="hm-muted">{{ message.created_at.strftime('%b %d, %Y %H:%M') }} · {{ message.status }}</small>{% if message.response_body %}<p><strong>Recruiter response:</strong> {{ message.response_body }}</p>{% endif %}</article>{% endfor %}{% endif %}
+  </section>
+</main>
+{% endblock %}
+{% block extra_scripts %}
+<script>
+document.querySelectorAll('[data-decision-form]').forEach(form => {
+  const action = form.querySelector('[data-decision-action]');
+  const reason = form.querySelector('[data-decision-reason]');
+  const updateReason = () => { reason.required = action.value === 'reject'; };
+  action.addEventListener('change', updateReason);
+  updateReason();
+});
+document.querySelectorAll('[data-confirm]').forEach(form => form.addEventListener('submit', event => {
+  if (!window.confirm(form.dataset.confirm)) event.preventDefault();
+}));
+</script>
+{% endblock %}
