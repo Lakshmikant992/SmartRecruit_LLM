@@ -2,8 +2,10 @@
 
 ## Deployment status
 
+- Local website URL: `http://127.0.0.1:5000`
 - Deployed website URL: **Not yet deployed from this workspace**
-- Database: configure a persistent PostgreSQL or Neon URL before production deployment
+- Database: local SQLite is verified; configure a persistent PostgreSQL or Neon URL before production deployment
+- GitHub: pushed commit `f957f10` to `main`
 - Repository: `Lakshmikant992/SmartRecruit_LLM`
 
 Do not commit production passwords, database DSNs, API keys, SMTP credentials, or secret keys.
@@ -78,7 +80,7 @@ Optional account environment variables:
 
 ## Remaining deployment blockers
 
-A live deployment cannot be verified because this workspace has no Render API key or service ID and no production PostgreSQL/Neon, MongoDB, or S3 credentials configured. Configure the environment variables above, deploy with `render.yaml`, then update this file with the verified public URL and private production administrator credential through a secure owner-only channel.
+A live deployment cannot be verified because this workspace has no Render API key or service ID and no production PostgreSQL/Neon, MongoDB, or S3 credentials configured. Configure the environment variables above, deploy with `render.yaml`, then update this file with the verified public URL and private production administrator credential through a secure owner-only channel. A GitHub push does not prove that an external host is live or that production credentials work.
 
 ## Safe reseeding
 
